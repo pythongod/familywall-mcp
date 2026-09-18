@@ -588,3 +588,59 @@ class TestParsedItemsResult:
         assert result.skipped == 0
         assert hasattr(result, "items")
         assert hasattr(result, "skipped")
+
+
+class TestSystemListDisplayNames:
+    """Tests for localized display names of FamilyWall's built-in lists."""
+
+    def test_system_shopping_list_gets_display_name(self) -> None:
+        """The default shopping list's untranslated key becomes its UI name."""
+        payload = [
+            {
+                "metaId": "taskList/8860021_8440036",
+                "name": "SYS-CAT-SHOPPINGLIST",
+                "taskListType": "SHOPPING_LIST",
+                "systemId": "-10",
+            }
+        ]
+        lists = parse_list_summaries(payload)
+        assert lists[0].name == "Einkaufen 🛒"
+        assert lists[0].list_id == "taskList/8860021_8440036"
+        assert lists[0].system_id == "-10"
+
+    def test_system_todo_list_gets_display_name(self) -> None:
+        """The default to-do list's untranslated key becomes its UI name."""
+        payload = [
+            {
+                "metaId": "taskList/8860021_8440037",
+                "name": "SYS-CAT-TODOS",
+                "taskListType": "TODOS",
+                "systemId": "-11",
+            }
+        ]
+        lists = parse_list_summaries(payload)
+        assert lists[0].name == "Zu erledigen ✅"
+
+    def test_user_named_list_is_untouched(self) -> None:
+        """A list the family named itself keeps its own name."""
+        payload = [
+            {
+                "metaId": "taskList/1",
+                "name": "Urlaub Südtirol",
+                "taskListType": "TODOS",
+            }
+        ]
+        lists = parse_list_summaries(payload)
+        assert lists[0].name == "Urlaub Südtirol"
+
+    def test_unknown_system_key_is_left_as_is(self) -> None:
+        """An unmapped SYS-CAT key passes through rather than being blanked."""
+        payload = [
+            {
+                "metaId": "taskList/2",
+                "name": "SYS-CAT-SOMETHING-NEW",
+                "taskListType": "OTHER",
+            }
+        ]
+        lists = parse_list_summaries(payload)
+        assert lists[0].name == "SYS-CAT-SOMETHING-NEW"

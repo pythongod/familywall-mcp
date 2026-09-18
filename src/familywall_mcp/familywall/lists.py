@@ -21,6 +21,17 @@ class ListType(StrEnum):
     OTHER = "OTHER"
 
 
+# FamilyWall's two built-in lists carry an untranslated localization key as their
+# `name` ("SYS-CAT-SHOPPINGLIST", "SYS-CAT-TODOS"); the web and mobile clients
+# resolve it against the account's locale before display. Nothing in the payload
+# carries the resolved string, so map the keys to the names this account's UI
+# shows. Keys absent from this map pass through unchanged.
+SYSTEM_LIST_DISPLAY_NAMES = {
+    "SYS-CAT-SHOPPINGLIST": "Einkaufen 🛒",
+    "SYS-CAT-TODOS": "Zu erledigen ✅",
+}
+
+
 class ShoppingList(DomainModel):
     """A shopping list summary from the wire protocol."""
 
@@ -192,6 +203,8 @@ def parse_list_summaries(payload: object) -> tuple[ShoppingList, ...]:
             raise MalformedPayloadError()
 
         _validate_prefix(meta_id, "taskList/")
+
+        name = SYSTEM_LIST_DISPLAY_NAMES.get(name, name)
 
         # Type handling: preserve raw, compute known
         type_raw = item.get("taskListType", "")
