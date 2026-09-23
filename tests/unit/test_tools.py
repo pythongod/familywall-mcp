@@ -452,3 +452,64 @@ async def test_add_list_item_with_idempotency_uses_receipt_repo() -> None:
     # Verify receipt was stored
     receipt = await receipt_repo.get(principal, "test-key-123")
     assert receipt is not None
+
+
+def _config(enable_writes: bool) -> AppConfig:
+    return AppConfig.from_env(
+        {
+            "FAMILYWALL_LOCAL_SUBJECT": "test-local-user",
+            "FAMILYWALL_MODE": "stdio",
+            "FAMILYWALL_ENABLE_WRITES": "true" if enable_writes else "false",
+        }
+    )
+
+
+async def test_create_calendar_event_refused_when_writes_disabled() -> None:
+    registry, pool = create_registry(_config(False), create_discovered_family())
+
+    result = await registry._create_calendar_event("Zahnarzt", "2026-09-25T14:00")
+
+    assert isinstance(result, ErrorResponse)
+    assert result.error_code == "writes_disabled"
+    assert pool.calls == []
+
+
+async def test_delete_calendar_event_refused_when_writes_disabled() -> None:
+    registry, pool = create_registry(_config(False), create_discovered_family())
+
+    result = await registry._delete_calendar_event("event/1_5", "2026-09-25")
+
+    assert isinstance(result, ErrorResponse)
+    assert result.error_code == "writes_disabled"
+    assert pool.calls == []
+
+
+@pytest.mark.parametrize(
+    ("start", "end", "all_day"),
+    [
+        ("not-a-date", None, False),
+        ("2026-09-25", None, False),  # timed event needs a time
+        ("2026-09-25T14:00", None, True),  # all-day event takes a bare date
+        ("2026-09-25T14:00", "2026-09-25", False),
+    ],
+)
+async def test_create_calendar_event_rejects_bad_times_with_zero_calls(
+    start: str, end: str | None, all_day: bool
+) -> None:
+    registry, pool = create_registry(_config(True), create_discovered_family())
+
+    result = await registry._create_calendar_event("X", start, end=end, all_day=all_day)
+
+    assert isinstance(result, ErrorResponse)
+    assert result.error_code == "invalid_argument"
+    assert pool.calls == []
+
+
+async def test_delete_calendar_event_rejects_bad_date_with_zero_calls() -> None:
+    registry, pool = create_registry(_config(True), create_discovered_family())
+
+    result = await registry._delete_calendar_event("event/1_5", "25.09.2026")
+
+    assert isinstance(result, ErrorResponse)
+    assert result.error_code == "invalid_argument"
+    assert pool.calls == []

@@ -12,7 +12,7 @@ Key design principles:
 
 from __future__ import annotations
 
-from datetime import date, datetime
+from datetime import UTC, date, datetime
 from typing import Any
 
 from familywall_mcp.errors import MalformedPayloadError
@@ -322,3 +322,127 @@ def build_interval_fields(
         "a00from": start_iso,
         "a00to": end_iso,
     }
+
+
+# evtcreate reads a time without an offset as UTC; the `timeZone` field does not
+# shift it. Live evidence (2026-09-23): "2026-09-30T14:00:00" sent with
+# timeZone=Europe/Berlin was stored as 2026-09-30T14:00:00.000Z. So timed events
+# are sent as their UTC wall-clock, which reads back as the intended instant.
+_WALL_CLOCK = "%Y-%m-%dT%H:%M:%S"
+
+
+def _single_event_fields(
+    title: str,
+    timezone: str,
+    location: str,
+    description: str,
+) -> dict[str, str]:
+    """Fields shared by every event this client creates.
+
+    Differs from the reference client in two deliberate ways: the timezone is the
+    member's own rather than a hard-coded Europe/London, and `isToAll` is "true",
+    matching the family-wide sharing of events created in the FamilyWall apps.
+    Recurrence is always NONE; series are out of scope for writes.
+    """
+    return {
+        "partnerScope": "Family",
+        "text": title,
+        "where": location,
+        "description": description,
+        "timeZone": timezone,
+        "isToAll": "true",
+        "private": "",
+        "picture": "$empty",
+        "recurrency": "NONE",
+        "recurrencyInterval": "1",
+        "recurrencyEndDate": "$empty",
+        "byDay": "",
+        "byMonthDay": "",
+        "reminderList": "$empty",
+    }
+
+
+def build_timed_event_fields(
+    *,
+    title: str,
+    start: datetime,
+    end: datetime,
+    timezone: str,
+    location: str = "",
+    description: str = "",
+) -> dict[str, str]:
+    """Build evtcreate fields for a single timed event.
+
+    Args:
+        title: Event title.
+        start: Timezone-aware start instant.
+        end: Timezone-aware end instant.
+        timezone: The member's IANA zone, recorded on the event.
+        location: Optional location text.
+        description: Optional description text.
+
+    Raises:
+        ValueError: If either datetime is naive.
+    """
+    if start.tzinfo is None or end.tzinfo is None:
+        raise ValueError("start and end must be timezone-aware")
+    fields = _single_event_fields(title, timezone, location, description)
+    fields["allDay"] = "false"
+    fields["startDate"] = start.astimezone(UTC).strftime(_WALL_CLOCK)
+    fields["endDate"] = end.astimezone(UTC).strftime(_WALL_CLOCK)
+    return fields
+
+
+def build_all_day_event_fields(
+    *,
+    title: str,
+    start_date: date,
+    end_date: date,
+    timezone: str,
+    location: str = "",
+    description: str = "",
+) -> dict[str, str]:
+    """Build evtcreate fields for a single all-day event.
+
+    Uses the encoding the server returns for all-day events: midnight on the
+    first day to 23:59:59 on the last, so `end_date` is inclusive.
+    """
+    fields = _single_event_fields(title, timezone, location, description)
+    fields["allDay"] = "true"
+    fields["startDate"] = f"{start_date.isoformat()}T00:00:00"
+    fields["endDate"] = f"{end_date.isoformat()}T23:59:59"
+    return fields
+
+
+def build_delete_event_fields(event_id: str) -> dict[str, str]:
+    """Build evtdelete fields.
+
+    `option=All` is the only option the reference client documents, and it
+    plausibly removes a whole series. Callers must establish that the target is
+    a single, non-recurring event before sending this.
+
+    Raises:
+        ValueError: If `event_id` is not an event identifier.
+    """
+    if not event_id.startswith("event/"):
+        raise ValueError("event_id must start with 'event/'")
+    return {
+        "partnerScope": "Family",
+        "option": "All",
+        "eventId.0": event_id,
+    }
+
+
+def parse_created_event_id(payload: object) -> str:
+    """Extract the new event's identifier from an evtcreate result.
+
+    Raises:
+        MalformedPayloadError: If the payload carries no event identifier.
+    """
+    if not isinstance(payload, dict):
+        raise MalformedPayloadError()
+    for key in ("eventId", "metaId"):
+        value = payload.get(key)
+        if isinstance(value, str) and value.startswith("event/"):
+            return value
+    raise MalformedPayloadError()

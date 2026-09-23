@@ -212,15 +212,42 @@ recurrence vocabulary they recorded (`recurrency`, `recurrencyInterval`,
 `byDay`, `byMonthDay`, `recurrencyEndDate`) is still accurate and still belongs
 to P8; the live `rrule` field is the read-path equivalent.
 
-## Mutations — excluded from v1
+## Mutations — single, non-recurring events only
 
-| Endpoint | Fields | Why excluded |
+Create and delete are implemented for single, non-recurring events and were
+live-verified on 2026-09-23 against a real account (Europe/Berlin). Recurring
+series and updates stay excluded.
+
+| Endpoint | Fields | Status |
 | --- | --- | --- |
-| `evtcreate` | `text`, `startDate`, `endDate`, `color`, `where`, `description`, `picture=$empty`, `timeZone=Europe/London`, `isToAll=false`, `private=`, `recurrencyInterval=1`, `recurrency=NONE`, `byDay=`, `byMonthDay=`, `recurrencyEndDate=$empty`, `reminderList=$empty` | `source-only`, no test. The hard-coded `Europe/London` timezone would create every event in the wrong zone for an Australian household |
+| `evtcreate` | `text`, `startDate`, `endDate`, `allDay`, `where`, `description`, `timeZone`, `isToAll=true`, `private=`, `picture=$empty`, `recurrency=NONE`, `recurrencyInterval=1`, `recurrencyEndDate=$empty`, `byDay=`, `byMonthDay=`, `reminderList=$empty` | **live-verified**, timed and all-day. See the encoding notes below |
+| `evtdelete` | `partnerScope=Family`, `option=All`, `eventId.0` | **live-verified** for single events; returns `"true"` and the event is absent from a re-read. Refused client-side for any series occurrence or series exception |
 | `evtupdate` | as create, plus `metaId` | `source-only`; unsafe without occurrence-vs-series semantics |
-| `evtdelete` | `option=All`, `eventId.0` | `source-only`. `option=All` plausibly deletes an entire series. Deleting a whole recurring series when the user asked to cancel one soccer practice is unacceptable |
 
-Calendar writes belong to P8 and only after recurrence semantics are proven.
+### Create encoding (live evidence)
+
+- **A time without an offset is read as UTC; `timeZone` does not shift it.**
+  `startDate=2026-09-30T14:00:00` with `timeZone=Europe/Berlin` was stored as
+  `2026-09-30T14:00:00.000Z` (16:00 in Berlin). The client therefore sends the
+  UTC wall-clock: 14:00 Berlin (CEST) goes out as `2026-09-30T12:00:00` and is
+  stored as `12:00:00.000Z`. `timeZone` is still sent and is stored on the event.
+- **All-day** takes `allDay=true` with `<date>T00:00:00` to `<last date>T23:59:59`
+  and is stored as the same values with `.000Z`, matching the read encoding.
+- `color` may be omitted; the server accepted every create without it.
+- `isToAll=true` shares the event with the whole family, matching 90 of the 98
+  events created in the FamilyWall apps in the verified account.
+- The create result carries the new `eventId`; a re-read over the start instant
+  (overlap-based interval) finds it.
+
+### Delete safety
+
+`option=All` is the only documented option and plausibly removes a whole series,
+so the client looks the event up on its local day first and refuses before any
+delete when `recurrency` is not `NONE`, `recurrencyExceptionOfId` is present, or
+`eventMasterId` differs from `eventId`. Checked read-only against 98 real events:
+all 58 series occurrences are refused and only the 40 single events are eligible.
+Deleting a series occurrence live was deliberately not attempted.
+
 `$empty` appears to be a sentinel for an omitted value; its meaning is
 `source-only`.
 

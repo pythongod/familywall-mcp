@@ -20,7 +20,7 @@ HTTPS — see [Known limitations](#known-limitations) and
 
 ## What it does
 
-Six MCP tools are exposed today:
+Eight MCP tools are exposed today:
 
 | Tool | Type | Description |
 | --- | --- | --- |
@@ -30,6 +30,8 @@ Six MCP tools are exposed today:
 | `get_week_overview` | read | A timezone-aware week of calendar events (Monday- or Sunday-start), with recurrence already expanded |
 | `add_list_item` | write | Add an item to a list, with an idempotency key so retries don't create duplicates |
 | `set_list_item_checked` | write | Mark a list item checked or unchecked (explicit target state, not a toggle) |
+| `create_calendar_event` | write | Create a single, non-recurring timed or all-day event, shared with the whole family |
+| `delete_calendar_event` | write | Delete a single, non-recurring event; refuses anything in a recurring series |
 
 A few things worth knowing about how these behave:
 
@@ -41,7 +43,7 @@ A few things worth knowing about how these behave:
   call returns the original result instead of creating a duplicate.
 - **`get_week_overview` covers calendar events only** — not meals, budgets or
   undated tasks.
-- There is no delete or move tool yet, and item `quantity` cannot be read back
+- There is no delete or move tool for list items yet, and item `quantity` cannot be read back
   (FamilyWall's API doesn't return it).
 
 See [docs/architecture.md](docs/architecture.md) for the full tool contract

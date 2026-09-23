@@ -3,8 +3,9 @@
 from __future__ import annotations
 
 import uuid
-from datetime import date
+from datetime import date, datetime, timedelta
 from typing import Literal
+from zoneinfo import ZoneInfo
 
 from mcp.server import MCPServer
 from mcp.types import ToolAnnotations
@@ -13,6 +14,7 @@ from familywall_mcp.config import AppConfig
 from familywall_mcp.errors import FamilyWallError
 from familywall_mcp.interfaces import ReceiptRepository
 from familywall_mcp.models import DomainModel
+from familywall_mcp.services.calendar_writes import CalendarWriteService
 from familywall_mcp.services.lists import ListService
 from familywall_mcp.services.principal_context import ContextResolver
 from familywall_mcp.services.session import SessionPool
@@ -92,6 +94,14 @@ class SetListItemCheckedResponse(DomainModel):
 
     family_name: str
     outcome: str
+
+
+class CalendarEventWriteResponse(DomainModel):
+    """Response from create_calendar_event and delete_calendar_event."""
+
+    family_name: str
+    outcome: str
+    event_id: str | None
 
 
 class ErrorResponse(DomainModel):
@@ -182,6 +192,31 @@ class ToolRegistry:
             description="Mark a list item as checked or unchecked.",
             annotations=ToolAnnotations(read_only_hint=False, destructive_hint=False),
         )(self._set_list_item_checked)
+
+        server.tool(
+            name="create_calendar_event",
+            description=(
+                "Create a single, non-recurring event on the family calendar, shared "
+                "with the whole family. Timed event: start and optional end as local "
+                "'YYYY-MM-DDTHH:MM' in the member's timezone (end defaults to one hour "
+                "later). All-day event: all_day=true with start and optional inclusive "
+                "end as 'YYYY-MM-DD'. Pass an idempotency_key so a retry cannot create "
+                "a duplicate event."
+            ),
+            annotations=ToolAnnotations(read_only_hint=False, destructive_hint=False),
+        )(self._create_calendar_event)
+
+        server.tool(
+            name="delete_calendar_event",
+            description=(
+                "Delete a single, non-recurring calendar event. Takes the event's "
+                "occurrence_id from get_week_overview and the day it is on "
+                "('YYYY-MM-DD'). Events that belong to a recurring series are refused "
+                "without being touched, because the delete could remove the entire "
+                "series."
+            ),
+            annotations=ToolAnnotations(read_only_hint=False, destructive_hint=True),
+        )(self._delete_calendar_event)
 
     async def _get_connection_status(self) -> ConnectionStatusResponse | ErrorResponse:
         """Get the connection status and authenticated member's timezone.
@@ -440,3 +475,153 @@ class ToolRegistry:
                 error_message=exc.info.message,
                 error_recovery=exc.info.recovery,
             )
+
+    async def _create_calendar_event(
+        self,
+        title: str,
+        start: str,
+        end: str | None = None,
+        all_day: bool = False,
+        location: str | None = None,
+        description: str | None = None,
+        idempotency_key: str | None = None,
+    ) -> CalendarEventWriteResponse | ErrorResponse:
+        """Create one non-recurring family calendar event.
+
+        If writes are disabled, returns an error response with zero upstream calls.
+        """
+        if not self._config.enable_writes:
+            return _writes_disabled()
+
+        try:
+            principal, ctx = await self._context_resolver.resolve()
+            timezone = ctx.authenticated_member_timezone
+            try:
+                start_at, end_at = _parse_event_times(start, end, all_day, timezone)
+            except ValueError as exc:
+                return ErrorResponse(
+                    error_code="invalid_argument",
+                    error_message=str(exc),
+                    error_recovery=(
+                        "Use 'YYYY-MM-DDTHH:MM' for timed events, or all_day=true "
+                        "with 'YYYY-MM-DD'."
+                    ),
+                )
+
+            service = CalendarWriteService(write_transport(self._session_pool, principal))
+            result = await service.create_event(
+                principal,
+                title=title,
+                start=start_at,
+                end=end_at,
+                all_day=all_day,
+                timezone=timezone,
+                location=location,
+                description=description,
+                operation_id=idempotency_key or str(uuid.uuid4()),
+                receipt_repository=self._receipt_repository,
+                family_id=ctx.family_context.family_id,
+                calendar_id=ctx.family_context.calendar_id,
+            )
+            return CalendarEventWriteResponse(
+                family_name=ctx.discovered_family.name,
+                outcome=result.outcome.value,
+                event_id=result.event_id,
+            )
+        except FamilyWallError as exc:
+            return ErrorResponse(
+                error_code=exc.info.code,
+                error_message=exc.info.message,
+                error_recovery=exc.info.recovery,
+            )
+
+    async def _delete_calendar_event(
+        self,
+        event_id: str,
+        date: str,
+        idempotency_key: str | None = None,
+    ) -> CalendarEventWriteResponse | ErrorResponse:
+        """Delete one single, non-recurring family calendar event.
+
+        If writes are disabled, returns an error response with zero upstream calls.
+        """
+        if not self._config.enable_writes:
+            return _writes_disabled()
+
+        try:
+            on_date = _parse_date(date)
+        except ValueError as exc:
+            return ErrorResponse(
+                error_code="invalid_argument",
+                error_message=str(exc),
+                error_recovery="Give the day the event is on as 'YYYY-MM-DD'.",
+            )
+
+        try:
+            principal, ctx = await self._context_resolver.resolve()
+            service = CalendarWriteService(write_transport(self._session_pool, principal))
+            result = await service.delete_event(
+                principal,
+                event_id=event_id,
+                on_date=on_date,
+                timezone=ctx.authenticated_member_timezone,
+                operation_id=idempotency_key or str(uuid.uuid4()),
+                receipt_repository=self._receipt_repository,
+                family_id=ctx.family_context.family_id,
+                calendar_id=ctx.family_context.calendar_id,
+            )
+            return CalendarEventWriteResponse(
+                family_name=ctx.discovered_family.name,
+                outcome=result.outcome.value,
+                event_id=result.event_id,
+            )
+        except FamilyWallError as exc:
+            return ErrorResponse(
+                error_code=exc.info.code,
+                error_message=exc.info.message,
+                error_recovery=exc.info.recovery,
+            )
+
+
+def _writes_disabled() -> ErrorResponse:
+    return ErrorResponse(
+        error_code="writes_disabled",
+        error_message="Write operations are disabled.",
+        error_recovery="Set FAMILYWALL_ENABLE_WRITES=true to enable writes.",
+    )
+
+
+def _parse_date(value: str) -> date:
+    """Parse a bare 'YYYY-MM-DD' date."""
+    if "T" in value:
+        raise ValueError(f"Expected a date without a time, got {value!r}.")
+    try:
+        return date.fromisoformat(value)
+    except ValueError as exc:
+        raise ValueError(f"Expected a 'YYYY-MM-DD' date, got {value!r}.") from exc
+
+
+def _parse_local_datetime(value: str, timezone: str) -> datetime:
+    """Parse 'YYYY-MM-DDTHH:MM[:SS]'; a value without an offset is local time."""
+    if "T" not in value:
+        raise ValueError(f"Expected a date and time, got {value!r}.")
+    try:
+        parsed = datetime.fromisoformat(value)
+    except ValueError as exc:
+        raise ValueError(f"Expected 'YYYY-MM-DDTHH:MM', got {value!r}.") from exc
+    return parsed if parsed.tzinfo else parsed.replace(tzinfo=ZoneInfo(timezone))
+
+
+def _parse_event_times(
+    start: str,
+    end: str | None,
+    all_day: bool,
+    timezone: str,
+) -> tuple[datetime | date, datetime | date]:
+    """Turn tool arguments into the service's typed start and end."""
+    if all_day:
+        start_date = _parse_date(start)
+        return start_date, _parse_date(end) if end else start_date
+    start_at = _parse_local_datetime(start, timezone)
+    end_at = _parse_local_datetime(end, timezone) if end else start_at + timedelta(hours=1)
+    return start_at, end_at
