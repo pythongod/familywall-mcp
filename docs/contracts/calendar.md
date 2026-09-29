@@ -214,15 +214,17 @@ to P8; the live `rrule` field is the read-path equivalent.
 
 ## Mutations — single, non-recurring events only
 
-Create and delete are implemented for single, non-recurring events and were
+Create, update and delete are implemented for single, non-recurring events and were
 live-verified on 2026-09-23 against a real account (Europe/Berlin). Recurring
-series and updates stay excluded.
+series stay excluded.
 
 | Endpoint | Fields | Status |
 | --- | --- | --- |
 | `evtcreate` | `text`, `startDate`, `endDate`, `allDay`, `where`, `description`, `timeZone`, `isToAll=true`, `private=`, `picture=$empty`, `recurrency=NONE`, `recurrencyInterval=1`, `recurrencyEndDate=$empty`, `byDay=`, `byMonthDay=`, `reminderList=$empty` | **live-verified**, timed and all-day. See the encoding notes below |
 | `evtdelete` | `partnerScope=Family`, `option=All`, `eventId.0` | **live-verified** for single events; returns `"true"` and the event is absent from a re-read. Refused client-side for any series occurrence or series exception |
-| `evtupdate` | as create, plus `metaId` | `source-only`; unsafe without occurrence-vs-series semantics |
+| `evtupdate` | `partnerScope=Family`, `option=All`, `metaId`, plus **only the changed fields** | **live-verified 2026-09-29** as a partial update for single events. See below |
+| `evtget` | `eventId` | **live-verified**: one event by id, including `reminderList` |
+| `evtupdateoption` / `evtdeleteoption` | `eventId` | **live-verified**: `["All"]` for a single event, `["All", "OnlyOne", "OnlyAfter"]` for a series occurrence |
 
 ### Create encoding (live evidence)
 
@@ -239,11 +241,32 @@ series and updates stay excluded.
 - The create result carries the new `eventId`; a re-read over the start instant
   (overlap-based interval) finds it.
 
+### Update semantics (live evidence, 2026-09-29)
+
+- **evtupdate is partial.** Fields that are not sent keep their values. A
+  title-only update, then a start/end-only update, then clearing `where` with an
+  empty string each left the event's reminder (`SNOOZE/MINUTE/30`), description,
+  sharing and privacy unchanged. This matters: 102 of 109 single events in the
+  verified account carry reminders, and the reference client's full-replacement
+  update (which sends `reminderList=$empty`) would have erased them.
+- The FamilyWall web app's own edit form sends only `text`, `startDate`,
+  `endDate`, `where`, `description`, `calendarId` and `picture`, consistent with
+  partial semantics.
+- Times use the same offset-less UTC wall-clock as create.
+- **The server states which options it offers.** `evtupdateoption` and
+  `evtdeleteoption` return `["All"]` for a single event and add `OnlyOne` and
+  `OnlyAfter` for a series occurrence, confirming that `option=All` on an
+  occurrence targets the whole series. Update and delete require exactly
+  `["All"]`, in addition to the client-side recurrence check.
+- Reminders are encoded like the web app's serialiser flattens nested values:
+  `reminderList.0.reminderType=SNOOZE`, `reminderList.0.reminderUnit=MINUTE`,
+  `reminderList.0.reminderValue=30` (verified on create).
+
 ### Delete safety
 
 `option=All` is the only documented option and plausibly removes a whole series,
-so the client looks the event up on its local day first and refuses before any
-delete when `recurrency` is not `NONE`, `recurrencyExceptionOfId` is present, or
+so the client looks the event up on its local day first, asks `evtdeleteoption`
+and refuses before any delete unless it returns exactly `["All"]`, or when `recurrency` is not `NONE`, `recurrencyExceptionOfId` is present, or
 `eventMasterId` differs from `eventId`. Checked read-only against 98 real events:
 all 58 series occurrences are refused and only the 40 single events are eligible.
 Deleting a series occurrence live was deliberately not attempted.

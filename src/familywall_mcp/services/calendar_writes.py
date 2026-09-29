@@ -1,4 +1,4 @@
-"""Single-event calendar writes: create and delete.
+"""Single-event calendar writes: create, update and delete.
 
 Scope is deliberately narrow. Only single, non-recurring events are created or
 deleted. The only delete the protocol is known to offer (`evtdelete` with
@@ -27,13 +27,21 @@ from familywall_mcp.errors import (
     TransportError,
 )
 from familywall_mcp.familywall.calendar import (
+    AllDaySpan,
     CalendarEvent,
+    TimedSpan,
+    all_day_wire_bounds,
     build_all_day_event_fields,
     build_delete_event_fields,
+    build_event_id_fields,
     build_interval_fields,
     build_timed_event_fields,
+    build_update_event_fields,
     parse_created_event_id,
+    parse_event_options,
     parse_events,
+    parse_single_event,
+    utc_wall_clock,
 )
 from familywall_mcp.interfaces import ReceiptRepository
 from familywall_mcp.models import DomainModel, OperationReceipt, Principal
@@ -81,6 +89,72 @@ def _local_day(on_date: date, zone: ZoneInfo) -> tuple[datetime, datetime]:
     start = datetime.combine(on_date, time(0), tzinfo=zone)
     end = datetime.combine(on_date + timedelta(days=1), time(0), tzinfo=zone)
     return start, end
+
+
+def _looks_like_series(event: CalendarEvent) -> bool:
+    """Client-side series check, from the event's own recurrence fields."""
+    return event.is_recurring or event.is_series_exception or event.series_id != event.occurrence_id
+
+
+def _series_error(verb: str) -> FamilyWallError:
+    past = {"delete": "deleted", "update": "changed"}[verb]
+    return FamilyWallError(
+        ErrorInfo(
+            code=f"recurring_event_{verb}_unsupported",
+            message=(
+                f"This event belongs to a recurring series. Doing this here could "
+                f"affect the whole series, so it was not {past}."
+            ),
+            recovery=f"{verb.capitalize()} this occurrence in the FamilyWall app.",
+        )
+    )
+
+
+def _updated_span(
+    span: TimedSpan | AllDaySpan,
+    start: datetime | date | None,
+    end: datetime | date | None,
+) -> TimedSpan | AllDaySpan | None:
+    """The span after applying a new start and/or end, or None if unchanged.
+
+    A new start without a new end moves the event and keeps its length.
+    """
+    if start is None and end is None:
+        return None
+    if isinstance(span, TimedSpan):
+        for value in (start, end):
+            if value is not None and (not isinstance(value, datetime) or value.tzinfo is None):
+                raise _invalid("A timed event takes times with a timezone, not dates.")
+        assert start is None or isinstance(start, datetime)
+        assert end is None or isinstance(end, datetime)
+        new_start = start if start is not None else span.start
+        if end is not None:
+            new_end = end
+        elif start is not None:
+            new_end = start + (span.end - span.start)
+        else:
+            new_end = span.end
+        if new_end <= new_start:
+            raise _invalid("The event ends before it starts.")
+        if new_end - new_start >= timedelta(days=MAX_EVENT_DAYS):
+            raise _invalid(f"The event is longer than {MAX_EVENT_DAYS} days.")
+        return TimedSpan(start=new_start.astimezone(UTC), end=new_end.astimezone(UTC))
+
+    for value in (start, end):
+        if value is not None and isinstance(value, datetime):
+            raise _invalid("An all-day event takes dates, not times.")
+    new_first = start if start is not None else span.start_date
+    if end is not None:
+        new_last = end
+    elif start is not None:
+        new_last = start + (span.end_date - span.start_date)
+    else:
+        new_last = span.end_date
+    if new_last < new_first:
+        raise _invalid("The event ends before it starts.")
+    if (new_last - new_first).days >= MAX_EVENT_DAYS:
+        raise _invalid(f"The event is longer than {MAX_EVENT_DAYS} days.")
+    return AllDaySpan(start_date=new_first, end_date=new_last)
 
 
 class CalendarWriteService:
@@ -273,21 +347,9 @@ class CalendarWriteService:
                     recovery="Check the event and its date with get_week_overview.",
                 )
             )
-        if (
-            target.is_recurring
-            or target.is_series_exception
-            or (target.series_id != target.occurrence_id)
-        ):
-            raise FamilyWallError(
-                ErrorInfo(
-                    code="recurring_event_delete_unsupported",
-                    message=(
-                        "This event belongs to a recurring series. Deleting it here "
-                        "could remove the whole series, so it was not deleted."
-                    ),
-                    recovery="Delete this occurrence in the FamilyWall app.",
-                )
-            )
+        if _looks_like_series(target):
+            raise _series_error("delete")
+        await self._require_single(event_id, "evtdeleteoption", "delete")
 
         await self._record(
             receipt_repository,
@@ -336,6 +398,159 @@ class CalendarWriteService:
             result,
         )
         return result
+
+    async def update_event(
+        self,
+        principal: Principal,
+        *,
+        event_id: str,
+        title: str | None,
+        start: datetime | date | None,
+        end: datetime | date | None,
+        location: str | None,
+        description: str | None,
+        timezone: str,
+        operation_id: str,
+        receipt_repository: ReceiptRepository,
+        family_id: str,
+        calendar_id: str,
+    ) -> EventWriteResult:
+        """Change some fields of one single, non-recurring event.
+
+        Only the given fields are sent; evtupdate leaves every other field,
+        including reminders and attendees, as it was. Moving only the start keeps
+        the duration. A timed event takes datetimes and an all-day event takes
+        dates; converting between the two is not supported. The event is read
+        with evtget before and after the update.
+
+        Returns:
+            CONFIRMED when the re-read shows every change, UNKNOWN when it does
+            not or the request's effect is unknowable, ACKNOWLEDGED when the
+            server accepted the update but the re-read failed.
+
+        Raises:
+            FamilyWallError: `invalid_event`, `recurring_event_update_unsupported`
+                (both with no update sent), or `operation_id_conflict`.
+        """
+        if not operation_id or not operation_id.strip():
+            raise ValueError("operation_id must not be empty")
+        if not event_id.startswith("event/"):
+            raise _invalid("That is not an event identifier.")
+        if title is not None:
+            title = title.strip()
+            if not title:
+                raise _invalid("The event needs a title.")
+            if len(title) > MAX_TITLE_LENGTH:
+                raise _invalid(f"The title is longer than {MAX_TITLE_LENGTH} characters.")
+        if all(v is None for v in (title, start, end, location, description)):
+            raise _invalid("Nothing to change.")
+        _zone(timezone)
+
+        # Keyed on the request, not the wire fields, so a replay needs no read.
+        request_hash = _payload_hash(
+            {
+                "event_id": event_id,
+                "title": repr(title),
+                "start": repr(start.isoformat() if start is not None else None),
+                "end": repr(end.isoformat() if end is not None else None),
+                "location": repr(location),
+                "description": repr(description),
+            }
+        )
+        replayed = await self._replay(principal, operation_id, request_hash, receipt_repository)
+        if replayed is not None:
+            return replayed
+
+        current = parse_single_event(
+            await self.transport.call("evtget", build_event_id_fields(event_id))
+        )
+        if _looks_like_series(current):
+            raise _series_error("update")
+
+        changes: dict[str, str] = {}
+        if title is not None:
+            changes["text"] = title
+        if location is not None:
+            changes["where"] = location
+        if description is not None:
+            changes["description"] = description
+        new_span = _updated_span(current.span, start, end)
+        if new_span is not None:
+            if isinstance(new_span, TimedSpan):
+                changes["startDate"] = utc_wall_clock(new_span.start)
+                changes["endDate"] = utc_wall_clock(new_span.end)
+            else:
+                changes["startDate"], changes["endDate"] = all_day_wire_bounds(
+                    new_span.start_date, new_span.end_date
+                )
+        fields = build_update_event_fields(event_id, changes)
+
+        await self._require_single(event_id, "evtupdateoption", "update")
+
+        await self._record(
+            receipt_repository,
+            principal,
+            family_id,
+            calendar_id,
+            operation_id,
+            request_hash,
+            "pending",
+        )
+        try:
+            await self.transport.call("evtupdate", fields)
+        except _UNCERTAIN_ERRORS:
+            await self._record(
+                receipt_repository,
+                principal,
+                family_id,
+                calendar_id,
+                operation_id,
+                request_hash,
+                "unknown",
+            )
+            return EventWriteResult(outcome=WriteOutcome.UNKNOWN, event_id=event_id)
+
+        try:
+            after = parse_single_event(
+                await self.transport.call("evtget", build_event_id_fields(event_id))
+            )
+        except FamilyWallError:
+            outcome = WriteOutcome.ACKNOWLEDGED
+        else:
+            applied = (
+                (title is None or after.title == title)
+                and (location is None or (after.location or "") == location)
+                and (description is None or (after.description or "") == description)
+                and (new_span is None or after.span == new_span)
+            )
+            outcome = WriteOutcome.CONFIRMED if applied else WriteOutcome.UNKNOWN
+
+        result = EventWriteResult(outcome=outcome, event_id=event_id)
+        status = "unknown" if outcome is WriteOutcome.UNKNOWN else "succeeded"
+        await self._record(
+            receipt_repository,
+            principal,
+            family_id,
+            calendar_id,
+            operation_id,
+            request_hash,
+            status,
+            result,
+        )
+        return result
+
+    async def _require_single(self, event_id: str, endpoint: str, verb: str) -> None:
+        """Ask the server which options it offers; a single event offers only "All".
+
+        A second check, independent of the client-side recurrence fields: for a
+        series occurrence the server also offers "OnlyOne" and "OnlyAfter", and
+        "All" would then apply to the whole series.
+        """
+        options = parse_event_options(
+            await self.transport.call(endpoint, build_event_id_fields(event_id))
+        )
+        if options != ("All",):
+            raise _series_error(verb)
 
     async def _replay(
         self,

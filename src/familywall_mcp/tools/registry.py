@@ -237,6 +237,21 @@ class ToolRegistry:
         )(self._create_calendar_event)
 
         server.tool(
+            name="update_calendar_event",
+            description=(
+                "Change the title, time, location or description of a single, "
+                "non-recurring calendar event, by its occurrence_id. Only the given "
+                "fields change; reminders, attendees and everything else stay as they "
+                "are. For a timed event give start/end as local 'YYYY-MM-DDTHH:MM'; "
+                "for an all-day event as 'YYYY-MM-DD'. A new start without a new end "
+                "moves the event and keeps its length. An empty string clears the "
+                "location or description. Events in a recurring series are refused "
+                "without being touched."
+            ),
+            annotations=ToolAnnotations(read_only_hint=False, destructive_hint=False),
+        )(self._update_calendar_event)
+
+        server.tool(
             name="delete_calendar_event",
             description=(
                 "Delete a single, non-recurring calendar event. Takes the event's "
@@ -593,6 +608,66 @@ class ToolRegistry:
                 error_recovery=exc.info.recovery,
             )
 
+    async def _update_calendar_event(
+        self,
+        event_id: str,
+        title: str | None = None,
+        start: str | None = None,
+        end: str | None = None,
+        location: str | None = None,
+        description: str | None = None,
+        idempotency_key: str | None = None,
+    ) -> CalendarEventWriteResponse | ErrorResponse:
+        """Change fields of one single, non-recurring family calendar event.
+
+        If writes are disabled, returns an error response with zero upstream calls.
+        """
+        if not self._config.enable_writes:
+            return _writes_disabled()
+
+        try:
+            principal, ctx = await self._context_resolver.resolve()
+            timezone = ctx.authenticated_member_timezone
+            try:
+                new_start = _parse_date_or_time(start, timezone) if start else None
+                new_end = _parse_date_or_time(end, timezone) if end else None
+            except ValueError as exc:
+                return ErrorResponse(
+                    error_code="invalid_argument",
+                    error_message=str(exc),
+                    error_recovery=(
+                        "Use 'YYYY-MM-DDTHH:MM' for a timed event, 'YYYY-MM-DD' for an "
+                        "all-day event."
+                    ),
+                )
+
+            service = CalendarWriteService(write_transport(self._session_pool, principal))
+            result = await service.update_event(
+                principal,
+                event_id=event_id,
+                title=title,
+                start=new_start,
+                end=new_end,
+                location=location,
+                description=description,
+                timezone=timezone,
+                operation_id=idempotency_key or str(uuid.uuid4()),
+                receipt_repository=self._receipt_repository,
+                family_id=ctx.family_context.family_id,
+                calendar_id=ctx.family_context.calendar_id,
+            )
+            return CalendarEventWriteResponse(
+                family_name=ctx.discovered_family.name,
+                outcome=result.outcome.value,
+                event_id=result.event_id,
+            )
+        except FamilyWallError as exc:
+            return ErrorResponse(
+                error_code=exc.info.code,
+                error_message=exc.info.message,
+                error_recovery=exc.info.recovery,
+            )
+
     async def _delete_calendar_event(
         self,
         event_id: str,
@@ -668,6 +743,11 @@ def _parse_local_datetime(value: str, timezone: str) -> datetime:
     except ValueError as exc:
         raise ValueError(f"Expected 'YYYY-MM-DDTHH:MM', got {value!r}.") from exc
     return parsed if parsed.tzinfo else parsed.replace(tzinfo=ZoneInfo(timezone))
+
+
+def _parse_date_or_time(value: str, timezone: str) -> date | datetime:
+    """A bare date for all-day events, or a local date and time for timed ones."""
+    return _parse_local_datetime(value, timezone) if "T" in value else _parse_date(value)
 
 
 def _parse_event_times(

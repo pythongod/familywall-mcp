@@ -353,12 +353,19 @@ class TestDeleteEvent:
     ) -> None:
         transport.reply("evtlistinterval", [wire_event("event/1_5")], [])
         transport.reply("evtdelete", "true")
+        transport.reply("evtdeleteoption", ["All"])
 
         result = await delete(service, principal, receipts, "event/1_5")
 
         assert result.outcome is WriteOutcome.CONFIRMED
-        assert transport.endpoints() == ["evtlistinterval", "evtdelete", "evtlistinterval"]
-        assert transport.calls[1][1] == {
+        assert transport.endpoints() == [
+            "evtlistinterval",
+            "evtdeleteoption",
+            "evtdelete",
+            "evtlistinterval",
+        ]
+        assert transport.calls[1][1] == {"partnerScope": "Family", "eventId": "event/1_5"}
+        assert transport.calls[2][1] == {
             "partnerScope": "Family",
             "option": "All",
             "eventId.0": "event/1_5",
@@ -373,6 +380,7 @@ class TestDeleteEvent:
     ) -> None:
         transport.reply("evtlistinterval", [wire_event("event/1_5")], [])
         transport.reply("evtdelete", "true")
+        transport.reply("evtdeleteoption", ["All"])
 
         await delete(service, principal, receipts, "event/1_5")
 
@@ -482,6 +490,7 @@ class TestDeleteEvent:
         """A delete that did not take effect is never reported as confirmed."""
         transport.reply("evtlistinterval", [wire_event("event/1_5")])
         transport.reply("evtdelete", "false")
+        transport.reply("evtdeleteoption", ["All"])
 
         result = await delete(service, principal, receipts, "event/1_5")
 
@@ -496,11 +505,12 @@ class TestDeleteEvent:
     ) -> None:
         transport.reply("evtlistinterval", [wire_event("event/1_5")])
         transport.reply("evtdelete", TransportError())
+        transport.reply("evtdeleteoption", ["All"])
 
         result = await delete(service, principal, receipts, "event/1_5")
 
         assert result.outcome is WriteOutcome.UNKNOWN
-        assert transport.endpoints() == ["evtlistinterval", "evtdelete"]
+        assert transport.endpoints() == ["evtlistinterval", "evtdeleteoption", "evtdelete"]
 
     async def test_replay_with_same_key_sends_nothing(
         self,
@@ -511,6 +521,7 @@ class TestDeleteEvent:
     ) -> None:
         transport.reply("evtlistinterval", [wire_event("event/1_5")], [])
         transport.reply("evtdelete", "true")
+        transport.reply("evtdeleteoption", ["All"])
         await delete(service, principal, receipts, "event/1_5")
         calls_after_first = len(transport.calls)
 
@@ -518,3 +529,40 @@ class TestDeleteEvent:
 
         assert again.outcome is WriteOutcome.CONFIRMED
         assert len(transport.calls) == calls_after_first
+
+
+class TestDeleteServerOptionCheck:
+    """The server's own option list is a second, independent single-event check."""
+
+    async def test_event_the_server_calls_a_series_is_refused(
+        self,
+        service: CalendarWriteService,
+        transport: ScriptedTransport,
+        principal: Principal,
+        receipts: InMemoryReceiptRepository,
+    ) -> None:
+        transport.reply("evtlistinterval", [wire_event("event/1_5")])
+        transport.reply("evtdeleteoption", ["All", "OnlyAfter", "OnlyOne"])
+
+        with pytest.raises(FamilyWallError) as exc:
+            await delete(service, principal, receipts, "event/1_5")
+
+        assert exc.value.info.code == "recurring_event_delete_unsupported"
+        assert "evtdelete" not in transport.endpoints()
+
+    async def test_client_detected_series_is_refused_without_asking_the_server(
+        self,
+        service: CalendarWriteService,
+        transport: ScriptedTransport,
+        principal: Principal,
+        receipts: InMemoryReceiptRepository,
+    ) -> None:
+        transport.reply(
+            "evtlistinterval",
+            [wire_event("event/1_8", recurrency="WEEKLY", rrule="FREQ=WEEKLY")],
+        )
+
+        with pytest.raises(FamilyWallError):
+            await delete(service, principal, receipts, "event/1_8")
+
+        assert transport.endpoints() == ["evtlistinterval"]

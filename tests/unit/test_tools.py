@@ -640,3 +640,33 @@ async def test_get_calendar_events_rejects_bad_input_with_zero_calls(
     assert isinstance(result, ErrorResponse)
     assert result.error_code == "invalid_argument"
     assert pool.calls == []
+
+
+async def test_update_calendar_event_refused_when_writes_disabled() -> None:
+    registry, pool = create_registry(_config(False), create_discovered_family())
+
+    result = await registry._update_calendar_event("event/1_5", title="Neu")
+
+    assert isinstance(result, ErrorResponse)
+    assert result.error_code == "writes_disabled"
+    assert pool.calls == []
+
+
+@pytest.mark.parametrize("start", ["07.10.2026", "2026-10-07 14:00x", "morgen"])
+async def test_update_calendar_event_rejects_bad_times_with_zero_calls(start: str) -> None:
+    registry, pool = create_registry(_config(True), create_discovered_family())
+
+    result = await registry._update_calendar_event("event/1_5", start=start)
+
+    assert isinstance(result, ErrorResponse)
+    assert result.error_code == "invalid_argument"
+    assert pool.calls == []
+
+
+def test_update_time_argument_accepts_dates_and_local_times() -> None:
+    from familywall_mcp.tools.registry import _parse_date_or_time
+
+    assert _parse_date_or_time("2026-10-07", "Europe/Berlin") == date(2026, 10, 7)
+    parsed = _parse_date_or_time("2026-10-07T14:30", "Europe/Berlin")
+    assert isinstance(parsed, datetime)
+    assert parsed.isoformat() == "2026-10-07T14:30:00+02:00"
