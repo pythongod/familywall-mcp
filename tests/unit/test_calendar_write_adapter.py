@@ -251,3 +251,108 @@ class TestEventUpdateWire:
 
         with pytest.raises(MalformedPayloadError):
             parse_event_options(payload)
+
+
+class TestReminders:
+    """Reminders replace the whole list on update; $empty clears it (live, 2026-09-29)."""
+
+    def test_reminder_fields_are_indexed_like_the_web_serialiser(self) -> None:
+        from familywall_mcp.familywall.calendar import Reminder, reminder_fields
+
+        assert reminder_fields((Reminder(unit="DAY", value=1), Reminder(unit="HOUR", value=2))) == {
+            "reminderList.0.reminderType": "SNOOZE",
+            "reminderList.0.reminderUnit": "DAY",
+            "reminderList.0.reminderValue": "1",
+            "reminderList.1.reminderType": "SNOOZE",
+            "reminderList.1.reminderUnit": "HOUR",
+            "reminderList.1.reminderValue": "2",
+        }
+
+    def test_no_reminders_is_an_explicit_empty_list(self) -> None:
+        from familywall_mcp.familywall.calendar import reminder_fields
+
+        assert reminder_fields(()) == {"reminderList": "$empty"}
+
+    def test_create_fields_carry_reminders(self) -> None:
+        from familywall_mcp.familywall.calendar import Reminder
+
+        fields = build_timed_event_fields(
+            title="X",
+            start=datetime(2026, 9, 25, 14, 0, tzinfo=BERLIN),
+            end=datetime(2026, 9, 25, 15, 0, tzinfo=BERLIN),
+            timezone="Europe/Berlin",
+            reminders=(Reminder(unit="MINUTE", value=30),),
+        )
+        assert "reminderList" not in fields
+        assert fields["reminderList.0.reminderUnit"] == "MINUTE"
+        assert fields["reminderList.0.reminderValue"] == "30"
+
+    def test_create_fields_default_to_no_reminder(self) -> None:
+        fields = build_all_day_event_fields(
+            title="X", start_date=date(2026, 9, 25), end_date=date(2026, 9, 25), timezone="UTC"
+        )
+        assert fields["reminderList"] == "$empty"
+
+    @pytest.mark.parametrize(("unit", "value"), [("WEEK", 1), ("DAY", -1)])
+    def test_reminder_rejects_bad_values(self, unit: str, value: int) -> None:
+        from pydantic import ValidationError
+
+        from familywall_mcp.familywall.calendar import Reminder
+
+        with pytest.raises(ValidationError):
+            Reminder(unit=unit, value=value)  # type: ignore[arg-type]
+
+    def test_events_parse_their_reminders(self) -> None:
+        from tests.support.calendar_fixtures import timed_event
+
+        from familywall_mcp.familywall.calendar import Reminder, parse_single_event
+
+        raw = {
+            **timed_event(),
+            "reminderList": [
+                {
+                    "reminderType": "SNOOZE",
+                    "reminderUnit": "DAY",
+                    "reminderValue": "1",
+                    "localId": "7",
+                },
+                {"reminderType": "SNOOZE", "reminderUnit": "FORTNIGHT", "reminderValue": "1"},
+                "garbage",
+            ],
+        }
+        assert parse_single_event(raw).reminders == (Reminder(unit="DAY", value=1),)
+
+    def test_event_without_reminders(self) -> None:
+        from tests.support.calendar_fixtures import timed_event
+
+        from familywall_mcp.familywall.calendar import parse_single_event
+
+        assert parse_single_event(timed_event()).reminders == ()
+
+    @pytest.mark.parametrize(
+        "payload",
+        [
+            {
+                "defaultReminderType": "SNOOZE",
+                "defaultReminderUnit": "DAY",
+                "defaultReminderValue": "1",
+            },
+            [
+                {
+                    "defaultReminderType": "SNOOZE",
+                    "defaultReminderUnit": "DAY",
+                    "defaultReminderValue": "1",
+                }
+            ],
+        ],
+    )
+    def test_parse_default_reminder(self, payload: object) -> None:
+        from familywall_mcp.familywall.calendar import Reminder, parse_default_reminder
+
+        assert parse_default_reminder(payload) == Reminder(unit="DAY", value=1)
+
+    @pytest.mark.parametrize("payload", [None, {}, [], {"defaultReminderUnit": "DAY"}, "x"])
+    def test_parse_default_reminder_absent(self, payload: object) -> None:
+        from familywall_mcp.familywall.calendar import parse_default_reminder
+
+        assert parse_default_reminder(payload) is None

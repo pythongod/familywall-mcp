@@ -29,6 +29,7 @@ from familywall_mcp.errors import (
 from familywall_mcp.familywall.calendar import (
     AllDaySpan,
     CalendarEvent,
+    Reminder,
     TimedSpan,
     all_day_wire_bounds,
     build_all_day_event_fields,
@@ -38,9 +39,11 @@ from familywall_mcp.familywall.calendar import (
     build_timed_event_fields,
     build_update_event_fields,
     parse_created_event_id,
+    parse_default_reminder,
     parse_event_options,
     parse_events,
     parse_single_event,
+    reminder_fields,
     utc_wall_clock,
 )
 from familywall_mcp.interfaces import ReceiptRepository
@@ -61,6 +64,8 @@ class EventWriteResult(DomainModel):
 
     outcome: WriteOutcome
     event_id: str | None = None
+    reminders: tuple[Reminder, ...] | None = None
+    """For a create: the reminders sent, after resolving the member's default."""
 
 
 def _invalid(message: str) -> FamilyWallError:
@@ -89,6 +94,13 @@ def _local_day(on_date: date, zone: ZoneInfo) -> tuple[datetime, datetime]:
     start = datetime.combine(on_date, time(0), tzinfo=zone)
     end = datetime.combine(on_date + timedelta(days=1), time(0), tzinfo=zone)
     return start, end
+
+
+def _same_reminders(actual: tuple[Reminder, ...], expected: tuple[Reminder, ...]) -> bool:
+    def key(r: Reminder) -> tuple[str, int]:
+        return (r.unit, r.value)
+
+    return sorted(map(key, actual)) == sorted(map(key, expected))
 
 
 def _looks_like_series(event: CalendarEvent) -> bool:
@@ -174,6 +186,7 @@ class CalendarWriteService:
         timezone: str,
         location: str | None,
         description: str | None,
+        reminders: tuple[Reminder, ...] | None = None,
         operation_id: str,
         receipt_repository: ReceiptRepository,
         family_id: str,
@@ -250,10 +263,17 @@ class CalendarWriteService:
             # Overlap-based interval: any window inside the event returns it.
             window = (start, start + timedelta(minutes=1))
 
-        payload_hash = _payload_hash(fields)
+        # Hash the request as asked for, so a replay needs no settings read.
+        requested = "default" if reminders is None else ",".join(r.label() for r in reminders)
+        payload_hash = _payload_hash({**fields, "__reminders__": requested})
         replayed = await self._replay(principal, operation_id, payload_hash, receipt_repository)
         if replayed is not None:
             return replayed
+
+        effective = await self._resolve_reminders(reminders, all_day)
+        fields = {k: v for k, v in fields.items() if k != "reminderList"} | reminder_fields(
+            effective
+        )
 
         await self._record(
             receipt_repository,
@@ -278,11 +298,11 @@ class CalendarWriteService:
                 payload_hash,
                 "unknown",
             )
-            return EventWriteResult(outcome=WriteOutcome.UNKNOWN)
+            return EventWriteResult(outcome=WriteOutcome.UNKNOWN, reminders=effective)
 
         present = await self._is_present(event_id, calendar_id, window)
         outcome = WriteOutcome.CONFIRMED if present else WriteOutcome.ACKNOWLEDGED
-        result = EventWriteResult(outcome=outcome, event_id=event_id)
+        result = EventWriteResult(outcome=outcome, event_id=event_id, reminders=effective)
         await self._record(
             receipt_repository,
             principal,
@@ -409,6 +429,7 @@ class CalendarWriteService:
         end: datetime | date | None,
         location: str | None,
         description: str | None,
+        reminders: tuple[Reminder, ...] | None = None,
         timezone: str,
         operation_id: str,
         receipt_repository: ReceiptRepository,
@@ -442,7 +463,7 @@ class CalendarWriteService:
                 raise _invalid("The event needs a title.")
             if len(title) > MAX_TITLE_LENGTH:
                 raise _invalid(f"The title is longer than {MAX_TITLE_LENGTH} characters.")
-        if all(v is None for v in (title, start, end, location, description)):
+        if all(v is None for v in (title, start, end, location, description, reminders)):
             raise _invalid("Nothing to change.")
         _zone(timezone)
 
@@ -455,6 +476,7 @@ class CalendarWriteService:
                 "end": repr(end.isoformat() if end is not None else None),
                 "location": repr(location),
                 "description": repr(description),
+                "reminders": repr(None if reminders is None else [r.label() for r in reminders]),
             }
         )
         replayed = await self._replay(principal, operation_id, request_hash, receipt_repository)
@@ -474,6 +496,8 @@ class CalendarWriteService:
             changes["where"] = location
         if description is not None:
             changes["description"] = description
+        if reminders is not None:
+            changes.update(reminder_fields(reminders))
         new_span = _updated_span(current.span, start, end)
         if new_span is not None:
             if isinstance(new_span, TimedSpan):
@@ -522,6 +546,7 @@ class CalendarWriteService:
                 and (location is None or (after.location or "") == location)
                 and (description is None or (after.description or "") == description)
                 and (new_span is None or after.span == new_span)
+                and (reminders is None or _same_reminders(after.reminders, reminders))
             )
             outcome = WriteOutcome.CONFIRMED if applied else WriteOutcome.UNKNOWN
 
@@ -538,6 +563,27 @@ class CalendarWriteService:
             result,
         )
         return result
+
+    async def _resolve_reminders(
+        self, requested: tuple[Reminder, ...] | None, all_day: bool
+    ) -> tuple[Reminder, ...]:
+        """The reminders to create an event with.
+
+        Mirrors the FamilyWall apps, where a new event gets its creator's own
+        default: in the verified account 64 of Jack's 70 timed events carry his
+        default (1 day), and 42 of his 49 all-day events a reminder at the start
+        of the day. If the member's setting cannot be read, the event is created
+        without a reminder rather than not at all.
+        """
+        if requested is not None:
+            return requested
+        if all_day:
+            return (Reminder(unit="MINUTE", value=0),)
+        try:
+            default = parse_default_reminder(await self.transport.call("settingsgetperfamily", {}))
+        except FamilyWallError:
+            return ()
+        return (default,) if default is not None else ()
 
     async def _require_single(self, event_id: str, endpoint: str, verb: str) -> None:
         """Ask the server which options it offers; a single event offers only "All".

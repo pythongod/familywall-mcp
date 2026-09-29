@@ -562,6 +562,7 @@ def test_event_view_timed_event_in_local_time() -> None:
         "location": None,
         "description": None,
         "recurring": False,
+        "reminders": [],
     }
 
 
@@ -688,3 +689,46 @@ async def test_list_edit_tools_refused_when_writes_disabled(method: str, args: t
     assert isinstance(result, ErrorResponse)
     assert result.error_code == "writes_disabled"
     assert pool.calls == []
+
+
+def test_parse_reminders_accepts_common_spellings() -> None:
+    from familywall_mcp.familywall.calendar import Reminder
+    from familywall_mcp.tools.registry import _parse_reminders
+
+    assert _parse_reminders(["30 MINUTE", "2 hours", "1 day", "0 minutes"]) == (
+        Reminder(unit="MINUTE", value=30),
+        Reminder(unit="HOUR", value=2),
+        Reminder(unit="DAY", value=1),
+        Reminder(unit="MINUTE", value=0),
+    )
+    assert _parse_reminders([]) == ()
+
+
+@pytest.mark.parametrize("bad", ["soon", "1 week", "-5 minutes", "minutes 30", ""])
+def test_parse_reminders_rejects_unknown_forms(bad: str) -> None:
+    from familywall_mcp.tools.registry import _parse_reminders
+
+    with pytest.raises(ValueError):
+        _parse_reminders([bad])
+
+
+async def test_create_calendar_event_rejects_bad_reminder_with_zero_calls() -> None:
+    registry, pool = create_registry(_config(True), create_discovered_family())
+
+    result = await registry._create_calendar_event("X", "2026-10-01T14:00", reminders=["bald"])
+
+    assert isinstance(result, ErrorResponse)
+    assert result.error_code == "invalid_argument"
+    assert pool.calls == []
+
+
+def test_event_view_lists_reminders() -> None:
+    from tests.support.calendar_fixtures import timed_event
+
+    from familywall_mcp.tools.registry import _event_view
+
+    raw = {
+        **timed_event(),
+        "reminderList": [{"reminderType": "SNOOZE", "reminderUnit": "DAY", "reminderValue": "1"}],
+    }
+    assert _event_view(_parsed(raw), "UTC")["reminders"] == ["1 DAY"]

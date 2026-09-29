@@ -13,7 +13,9 @@ Key design principles:
 from __future__ import annotations
 
 from datetime import UTC, date, datetime
-from typing import Any
+from typing import Any, Literal
+
+from pydantic import Field
 
 from familywall_mcp.errors import MalformedPayloadError
 from familywall_mcp.familywall.wire import coerce_bool
@@ -38,6 +40,20 @@ class AllDaySpan(DomainModel):
 
     end_date: date
     """Calendar date, taken verbatim from the UTC date component."""
+
+
+class Reminder(DomainModel):
+    """A notification before an event: `value` `unit`s ahead of its start.
+
+    Every reminder seen in the verified account has reminderType SNOOZE, so that
+    is the only type this client sends.
+    """
+
+    unit: Literal["MINUTE", "HOUR", "DAY"]
+    value: int = Field(ge=0, le=100_000)
+
+    def label(self) -> str:
+        return f"{self.value} {self.unit}"
 
 
 class CalendarEvent(DomainModel):
@@ -87,6 +103,9 @@ class CalendarEvent(DomainModel):
 
     is_series_exception: bool
     """True if recurrencyExceptionOfId is present."""
+
+    reminders: tuple[Reminder, ...] = ()
+    """Reminders with a known unit; malformed entries are skipped."""
 
 
 class ParsedEvents(DomainModel):
@@ -250,6 +269,7 @@ def _parse_single_event(obj: Any) -> CalendarEvent:
         recurrence_rule=recurrence_rule,
         is_recurring=is_recurring,
         is_series_exception=is_series_exception,
+        reminders=_parse_reminder_list(obj.get("reminderList")),
     )
 
 
@@ -352,6 +372,7 @@ def _single_event_fields(
     timezone: str,
     location: str,
     description: str,
+    reminders: tuple[Reminder, ...] = (),
 ) -> dict[str, str]:
     """Fields shared by every event this client creates.
 
@@ -374,7 +395,7 @@ def _single_event_fields(
         "recurrencyEndDate": "$empty",
         "byDay": "",
         "byMonthDay": "",
-        "reminderList": "$empty",
+        **reminder_fields(reminders),
     }
 
 
@@ -386,6 +407,7 @@ def build_timed_event_fields(
     timezone: str,
     location: str = "",
     description: str = "",
+    reminders: tuple[Reminder, ...] = (),
 ) -> dict[str, str]:
     """Build evtcreate fields for a single timed event.
 
@@ -400,7 +422,7 @@ def build_timed_event_fields(
     Raises:
         ValueError: If either datetime is naive.
     """
-    fields = _single_event_fields(title, timezone, location, description)
+    fields = _single_event_fields(title, timezone, location, description, reminders)
     fields["allDay"] = "false"
     fields["startDate"] = utc_wall_clock(start)
     fields["endDate"] = utc_wall_clock(end)
@@ -415,13 +437,14 @@ def build_all_day_event_fields(
     timezone: str,
     location: str = "",
     description: str = "",
+    reminders: tuple[Reminder, ...] = (),
 ) -> dict[str, str]:
     """Build evtcreate fields for a single all-day event.
 
     Uses the encoding the server returns for all-day events: midnight on the
     first day to 23:59:59 on the last, so `end_date` is inclusive.
     """
-    fields = _single_event_fields(title, timezone, location, description)
+    fields = _single_event_fields(title, timezone, location, description, reminders)
     fields["allDay"] = "true"
     fields["startDate"], fields["endDate"] = all_day_wire_bounds(start_date, end_date)
     return fields
@@ -518,3 +541,61 @@ def parse_event_options(payload: object) -> tuple[str, ...]:
     if not isinstance(payload, list) or not all(isinstance(o, str) for o in payload):
         raise MalformedPayloadError()
     return tuple(payload)
+
+
+def reminder_fields(reminders: tuple[Reminder, ...]) -> dict[str, str]:
+    """Encode reminders as the web app's serialiser flattens them.
+
+    A reminder list sent to evtcreate or evtupdate replaces the event's whole
+    list, and "$empty" clears it (live evidence, 2026-09-29).
+    """
+    if not reminders:
+        return {"reminderList": "$empty"}
+    fields: dict[str, str] = {}
+    for index, reminder in enumerate(reminders):
+        prefix = f"reminderList.{index}."
+        fields[prefix + "reminderType"] = "SNOOZE"
+        fields[prefix + "reminderUnit"] = reminder.unit
+        fields[prefix + "reminderValue"] = str(reminder.value)
+    return fields
+
+
+def _parse_reminder_list(raw: object) -> tuple[Reminder, ...]:
+    """Parse an event's reminderList, skipping entries that are not understood."""
+    if not isinstance(raw, list):
+        return ()
+    parsed: list[Reminder] = []
+    for entry in raw:
+        if not isinstance(entry, dict):
+            continue
+        value = entry.get("reminderValue")
+        if not isinstance(value, (str, int)):
+            continue
+        try:
+            parsed.append(
+                Reminder.model_validate({"unit": entry.get("reminderUnit"), "value": int(value)})
+            )
+        except (TypeError, ValueError):
+            continue
+    return tuple(parsed)
+
+
+def parse_default_reminder(payload: object) -> Reminder | None:
+    """The member's default reminder from settingsgetperfamily, if it has one.
+
+    The FamilyWall apps give a new timed event its creator's default reminder;
+    this is that setting (defaultReminderUnit / defaultReminderValue).
+    """
+    if isinstance(payload, list):
+        payload = payload[0] if payload else None
+    if not isinstance(payload, dict):
+        return None
+    value = payload.get("defaultReminderValue")
+    if not isinstance(value, (str, int)):
+        return None
+    try:
+        return Reminder.model_validate(
+            {"unit": payload.get("defaultReminderUnit"), "value": int(value)}
+        )
+    except (TypeError, ValueError):
+        return None

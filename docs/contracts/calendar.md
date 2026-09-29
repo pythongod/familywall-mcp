@@ -262,6 +262,22 @@ series stay excluded.
   `reminderList.0.reminderType=SNOOZE`, `reminderList.0.reminderUnit=MINUTE`,
   `reminderList.0.reminderValue=30` (verified on create).
 
+### Reminders (live evidence, 2026-09-29)
+
+- An event's `reminderList` is sent as `reminderList.<i>.reminderType=SNOOZE`,
+  `.reminderUnit` (`MINUTE`/`HOUR`/`DAY`) and `.reminderValue`. On evtupdate the
+  list **replaces** the event's reminders; `reminderList=$empty` removes them all.
+  Other fields are untouched either way.
+- The FamilyWall apps give a new event its **creator's own default**: in the
+  verified account 64 of Jack's 70 timed events carry his default of 1 day, and
+  106 of 107 timed events by the other member carry 30 minutes. That default is
+  `defaultReminderUnit`/`defaultReminderValue` in `settingsgetperfamily`.
+  All-day events get a reminder at the start of the day (`0 MINUTE`, 42 of 49).
+- `create_calendar_event` mirrors this: without `reminders`, a timed event gets
+  the member's default read live from `settingsgetperfamily`, an all-day event
+  `0 MINUTE`. If the setting cannot be read, the event is created without a
+  reminder and the response reports the reminders actually sent.
+
 ### Delete safety
 
 `option=All` is the only documented option and plausibly removes a whole series,

@@ -34,8 +34,8 @@ Thirteen MCP tools are exposed today:
 | `update_list_item` | write | Change a list item's text; its checked state, list, category and due date are kept |
 | `delete_list_item` | write | Delete one list item; requires its current text as confirmation, because there is no undo |
 | `delete_list` | write | Delete a whole list and its items; requires its current name as confirmation; built-in lists are refused |
-| `create_calendar_event` | write | Create a single, non-recurring timed or all-day event, shared with the whole family |
-| `update_calendar_event` | write | Change the title, time, location or description of a single, non-recurring event; only the given fields change, reminders are kept |
+| `create_calendar_event` | write | Create a single, non-recurring timed or all-day event, shared with the whole family, with the member's default reminder unless reminders are given |
+| `update_calendar_event` | write | Change the title, time, location, description or reminders of a single, non-recurring event; only the given fields change |
 | `delete_calendar_event` | write | Delete a single, non-recurring event; refuses anything in a recurring series |
 
 A few things worth knowing about how these behave:

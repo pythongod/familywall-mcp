@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import re
 import uuid
 from collections.abc import Awaitable, Callable
 from datetime import date, datetime, timedelta
@@ -13,7 +14,7 @@ from mcp.types import ToolAnnotations
 
 from familywall_mcp.config import AppConfig
 from familywall_mcp.errors import FamilyWallError
-from familywall_mcp.familywall.calendar import CalendarEvent, TimedSpan
+from familywall_mcp.familywall.calendar import CalendarEvent, Reminder, TimedSpan
 from familywall_mcp.interfaces import ReceiptRepository
 from familywall_mcp.models import DomainModel, Principal
 from familywall_mcp.services.calendar import WeekOverview
@@ -126,6 +127,7 @@ class CalendarEventWriteResponse(DomainModel):
     family_name: str
     outcome: str
     event_id: str | None
+    reminders: tuple[str, ...] | None = None
 
 
 class ErrorResponse(DomainModel):
@@ -268,8 +270,12 @@ class ToolRegistry:
                 "with the whole family. Timed event: start and optional end as local "
                 "'YYYY-MM-DDTHH:MM' in the member's timezone (end defaults to one hour "
                 "later). All-day event: all_day=true with start and optional inclusive "
-                "end as 'YYYY-MM-DD'. Pass an idempotency_key so a retry cannot create "
-                "a duplicate event."
+                "end as 'YYYY-MM-DD'. Without reminders the event gets what the "
+                "FamilyWall app would give it: the member's own default reminder for a "
+                "timed event, a reminder at the start of the day for an all-day one. "
+                "reminders takes values like '30 minutes', '2 hours', '1 day'; an empty "
+                "list means no reminder. Pass an idempotency_key so a retry cannot "
+                "create a duplicate event."
             ),
             annotations=ToolAnnotations(read_only_hint=False, destructive_hint=False),
         )(self._create_calendar_event)
@@ -283,8 +289,9 @@ class ToolRegistry:
                 "are. For a timed event give start/end as local 'YYYY-MM-DDTHH:MM'; "
                 "for an all-day event as 'YYYY-MM-DD'. A new start without a new end "
                 "moves the event and keeps its length. An empty string clears the "
-                "location or description. Events in a recurring series are refused "
-                "without being touched."
+                "location or description. reminders replaces all reminders (values like "
+                "'30 minutes', '1 day'; an empty list removes them). Events in a "
+                "recurring series are refused without being touched."
             ),
             annotations=ToolAnnotations(read_only_hint=False, destructive_hint=False),
         )(self._update_calendar_event)
@@ -667,6 +674,7 @@ class ToolRegistry:
         all_day: bool = False,
         location: str | None = None,
         description: str | None = None,
+        reminders: list[str] | None = None,
         idempotency_key: str | None = None,
     ) -> CalendarEventWriteResponse | ErrorResponse:
         """Create one non-recurring family calendar event.
@@ -681,6 +689,7 @@ class ToolRegistry:
             timezone = ctx.authenticated_member_timezone
             try:
                 start_at, end_at = _parse_event_times(start, end, all_day, timezone)
+                wanted = _parse_reminders(reminders) if reminders is not None else None
             except ValueError as exc:
                 return ErrorResponse(
                     error_code="invalid_argument",
@@ -701,6 +710,7 @@ class ToolRegistry:
                 timezone=timezone,
                 location=location,
                 description=description,
+                reminders=wanted,
                 operation_id=idempotency_key or str(uuid.uuid4()),
                 receipt_repository=self._receipt_repository,
                 family_id=ctx.family_context.family_id,
@@ -710,6 +720,11 @@ class ToolRegistry:
                 family_name=ctx.discovered_family.name,
                 outcome=result.outcome.value,
                 event_id=result.event_id,
+                reminders=(
+                    tuple(r.label() for r in result.reminders)
+                    if result.reminders is not None
+                    else None
+                ),
             )
         except FamilyWallError as exc:
             return ErrorResponse(
@@ -726,6 +741,7 @@ class ToolRegistry:
         end: str | None = None,
         location: str | None = None,
         description: str | None = None,
+        reminders: list[str] | None = None,
         idempotency_key: str | None = None,
     ) -> CalendarEventWriteResponse | ErrorResponse:
         """Change fields of one single, non-recurring family calendar event.
@@ -741,6 +757,7 @@ class ToolRegistry:
             try:
                 new_start = _parse_date_or_time(start, timezone) if start else None
                 new_end = _parse_date_or_time(end, timezone) if end else None
+                new_reminders = _parse_reminders(reminders) if reminders is not None else None
             except ValueError as exc:
                 return ErrorResponse(
                     error_code="invalid_argument",
@@ -760,6 +777,7 @@ class ToolRegistry:
                 end=new_end,
                 location=location,
                 description=description,
+                reminders=new_reminders,
                 timezone=timezone,
                 operation_id=idempotency_key or str(uuid.uuid4()),
                 receipt_repository=self._receipt_repository,
@@ -855,6 +873,35 @@ def _parse_local_datetime(value: str, timezone: str) -> datetime:
     return parsed if parsed.tzinfo else parsed.replace(tzinfo=ZoneInfo(timezone))
 
 
+_REMINDER_UNITS = {
+    "minute": "MINUTE",
+    "minutes": "MINUTE",
+    "min": "MINUTE",
+    "m": "MINUTE",
+    "hour": "HOUR",
+    "hours": "HOUR",
+    "h": "HOUR",
+    "day": "DAY",
+    "days": "DAY",
+    "d": "DAY",
+}
+_REMINDER = re.compile(r"^\s*(\d+)\s*([a-z]+)\s*$", re.IGNORECASE)
+
+
+def _parse_reminders(values: list[str]) -> tuple[Reminder, ...]:
+    """Parse reminders like '30 minutes', '2 h' or '1 day'."""
+    parsed: list[Reminder] = []
+    for value in values:
+        match = _REMINDER.match(value)
+        unit = _REMINDER_UNITS.get(match.group(2).lower()) if match else None
+        if match is None or unit is None:
+            raise ValueError(
+                f"Expected a reminder like '30 minutes', '2 hours' or '1 day', got {value!r}."
+            )
+        parsed.append(Reminder(unit=unit, value=int(match.group(1))))  # type: ignore[arg-type]
+    return tuple(parsed)
+
+
 def _parse_date_or_time(value: str, timezone: str) -> date | datetime:
     """A bare date for all-day events, or a local date and time for timed ones."""
     return _parse_local_datetime(value, timezone) if "T" in value else _parse_date(value)
@@ -903,6 +950,7 @@ def _event_view(event: CalendarEvent, timezone: str) -> dict[str, object]:
         "location": event.location or None,
         "description": event.description or None,
         "recurring": event.is_recurring or event.is_series_exception,
+        "reminders": [r.label() for r in event.reminders],
     }
 
 

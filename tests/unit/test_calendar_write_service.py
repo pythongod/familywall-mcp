@@ -114,6 +114,7 @@ async def create_timed(
         timezone="Europe/Berlin",
         location=None,
         description=None,
+        reminders=(),  # default resolution is covered in test_calendar_reminders.py
         operation_id=operation_id,
         receipt_repository=receipts,
         family_id=FAMILY,
