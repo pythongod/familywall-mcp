@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import uuid
+from collections.abc import Awaitable, Callable
 from datetime import date, datetime, timedelta
 from typing import Literal
 from zoneinfo import ZoneInfo
@@ -14,9 +15,10 @@ from familywall_mcp.config import AppConfig
 from familywall_mcp.errors import FamilyWallError
 from familywall_mcp.familywall.calendar import CalendarEvent, TimedSpan
 from familywall_mcp.interfaces import ReceiptRepository
-from familywall_mcp.models import DomainModel
+from familywall_mcp.models import DomainModel, Principal
 from familywall_mcp.services.calendar import WeekOverview
 from familywall_mcp.services.calendar_writes import CalendarWriteService
+from familywall_mcp.services.list_edits import ListEditService, ListWriteResult
 from familywall_mcp.services.lists import ListService
 from familywall_mcp.services.principal_context import ContextResolver
 from familywall_mcp.services.session import SessionPool
@@ -106,6 +108,13 @@ class AddListItemResponse(DomainModel):
 
 class SetListItemCheckedResponse(DomainModel):
     """Response from set_list_item_checked."""
+
+    family_name: str
+    outcome: str
+
+
+class ListWriteResponse(DomainModel):
+    """Response from update_list_item, delete_list_item and delete_list."""
 
     family_name: str
     outcome: str
@@ -222,6 +231,35 @@ class ToolRegistry:
             description="Mark a list item as checked or unchecked.",
             annotations=ToolAnnotations(read_only_hint=False, destructive_hint=False),
         )(self._set_list_item_checked)
+
+        server.tool(
+            name="update_list_item",
+            description=(
+                "Change the text of a list item by its item_id. Its checked state, "
+                "list, category, due date and everything else stay as they are."
+            ),
+            annotations=ToolAnnotations(read_only_hint=False, destructive_hint=False),
+        )(self._update_list_item)
+
+        server.tool(
+            name="delete_list_item",
+            description=(
+                "Delete one list item by its item_id. There is no undo, so expected_text "
+                "must repeat the item's current text; a mismatch deletes nothing."
+            ),
+            annotations=ToolAnnotations(read_only_hint=False, destructive_hint=True),
+        )(self._delete_list_item)
+
+        server.tool(
+            name="delete_list",
+            description=(
+                "Delete a whole list, including all its items, by its list_id. There "
+                "is no undo, so expected_name must repeat the list's current name; a "
+                "mismatch deletes nothing. FamilyWall's built-in shopping and to-do "
+                "lists are refused."
+            ),
+            annotations=ToolAnnotations(read_only_hint=False, destructive_hint=True),
+        )(self._delete_list)
 
         server.tool(
             name="create_calendar_event",
@@ -541,6 +579,78 @@ class ToolRegistry:
             return SetListItemCheckedResponse(
                 family_name=ctx.discovered_family.name,
                 outcome=result.outcome.value,
+            )
+        except FamilyWallError as exc:
+            return ErrorResponse(
+                error_code=exc.info.code,
+                error_message=exc.info.message,
+                error_recovery=exc.info.recovery,
+            )
+
+    async def _update_list_item(
+        self,
+        item_id: str,
+        text: str,
+        idempotency_key: str | None = None,
+    ) -> ListWriteResponse | ErrorResponse:
+        """Change a list item's text. Zero upstream calls when writes are disabled."""
+        if not self._config.enable_writes:
+            return _writes_disabled()
+        return await self._list_edit(
+            lambda service, principal, op_id, family_id: service.update_item_text(
+                principal, item_id, text, op_id, self._receipt_repository, family_id
+            ),
+            idempotency_key,
+        )
+
+    async def _delete_list_item(
+        self,
+        item_id: str,
+        expected_text: str,
+        idempotency_key: str | None = None,
+    ) -> ListWriteResponse | ErrorResponse:
+        """Delete one list item. Zero upstream calls when writes are disabled."""
+        if not self._config.enable_writes:
+            return _writes_disabled()
+        return await self._list_edit(
+            lambda service, principal, op_id, family_id: service.delete_item(
+                principal, item_id, expected_text, op_id, self._receipt_repository, family_id
+            ),
+            idempotency_key,
+        )
+
+    async def _delete_list(
+        self,
+        list_id: str,
+        expected_name: str,
+        idempotency_key: str | None = None,
+    ) -> ListWriteResponse | ErrorResponse:
+        """Delete a whole list. Zero upstream calls when writes are disabled."""
+        if not self._config.enable_writes:
+            return _writes_disabled()
+        return await self._list_edit(
+            lambda service, principal, op_id, family_id: service.delete_list(
+                principal, list_id, expected_name, op_id, self._receipt_repository, family_id
+            ),
+            idempotency_key,
+        )
+
+    async def _list_edit(
+        self,
+        operation: Callable[[ListEditService, Principal, str, str], Awaitable[ListWriteResult]],
+        idempotency_key: str | None,
+    ) -> ListWriteResponse | ErrorResponse:
+        try:
+            principal, ctx = await self._context_resolver.resolve()
+            service = ListEditService(write_transport(self._session_pool, principal))
+            result = await operation(
+                service,
+                principal,
+                idempotency_key or str(uuid.uuid4()),
+                ctx.family_context.family_id,
+            )
+            return ListWriteResponse(
+                family_name=ctx.discovered_family.name, outcome=result.outcome.value
             )
         except FamilyWallError as exc:
             return ErrorResponse(

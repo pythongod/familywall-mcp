@@ -670,3 +670,21 @@ def test_update_time_argument_accepts_dates_and_local_times() -> None:
     parsed = _parse_date_or_time("2026-10-07T14:30", "Europe/Berlin")
     assert isinstance(parsed, datetime)
     assert parsed.isoformat() == "2026-10-07T14:30:00+02:00"
+
+
+@pytest.mark.parametrize(
+    ("method", "args"),
+    [
+        ("_update_list_item", ("task/1", "Neu")),
+        ("_delete_list_item", ("task/1", "Milch")),
+        ("_delete_list", ("taskList/9", "Bulli Tour 2025 (1)")),
+    ],
+)
+async def test_list_edit_tools_refused_when_writes_disabled(method: str, args: tuple) -> None:
+    registry, pool = create_registry(_config(False), create_discovered_family())
+
+    result = await getattr(registry, method)(*args)
+
+    assert isinstance(result, ErrorResponse)
+    assert result.error_code == "writes_disabled"
+    assert pool.calls == []
