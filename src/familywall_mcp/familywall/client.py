@@ -45,6 +45,10 @@ class FamilyWallSession:
         self._connect_timeout = connect_timeout
         self._read_timeout = read_timeout
         self._jsessionid: str | None = None
+        # Every other cookie FamilyWall sets on this session, notably the AWS
+        # load balancer's AWSALB/AWSALBCORS: they pin the session to the backend
+        # that knows it. Owned by this session, never by the shared client.
+        self._cookies: dict[str, str] = {}
         self._token_csrf: str | None = None
 
     def __repr__(self) -> str:
@@ -162,6 +166,9 @@ class FamilyWallSession:
         # Store credentials
         self._jsessionid = jsessionid
         self._token_csrf = token_csrf
+        self._cookies = {
+            name: value for name, value in response.cookies.items() if name != "JSESSIONID"
+        }
 
     async def _send(
         self,
@@ -230,9 +237,15 @@ class FamilyWallSession:
             connect=self._connect_timeout,
         )
 
-        # The live probe confirmed JSESSIONID alone is sufficient. It is set as
-        # an explicit Cookie header so the shared client's cookie jar, which may
-        # hold another session's JSESSIONID, is never consulted.
+        # This session's own cookies go in an explicit Cookie header, so the
+        # shared client's cookie jar, which may hold another session's cookies,
+        # is never consulted. JSESSIONID alone is not enough: without the load
+        # balancer's AWSALB cookies a request can reach a backend that does not
+        # know the session and is refused as expired (live, 2026-10-10).
+        cookie_header = "; ".join(
+            f"{name}={value}"
+            for name, value in {"JSESSIONID": self._jsessionid, **self._cookies}.items()
+        )
         try:
             response = await self._send(
                 url,
@@ -240,7 +253,7 @@ class FamilyWallSession:
                 {
                     "Content-Type": "application/x-www-form-urlencoded; charset=UTF-8",
                     "tokencsrf": self._token_csrf,
-                    "Cookie": f"JSESSIONID={self._jsessionid}",
+                    "Cookie": cookie_header,
                 },
                 timeout,
             )
@@ -262,6 +275,13 @@ class FamilyWallSession:
                     endpoint=endpoint,
                 )
             ) from exc
+
+        # The load balancer refreshes its cookies on responses; keep them current.
+        for name, value in response.cookies.items():
+            if name == "JSESSIONID":
+                self._jsessionid = value
+            else:
+                self._cookies[name] = value
 
         # Handle rate limiting
         if response.status_code == 429:
