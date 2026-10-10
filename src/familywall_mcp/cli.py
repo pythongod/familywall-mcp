@@ -18,7 +18,22 @@ def build_parser() -> argparse.ArgumentParser:
     subparsers = parser.add_subparsers(dest="command")
     serve = subparsers.add_parser("serve", help="start the MCP server on stdio")
     serve.add_argument("--mode", choices=("stdio", "hosted"), help="optional mode override")
+    subparsers.add_parser(
+        "agent-token",
+        help="generate a static agent token and the SHA-256 digest to configure",
+    )
     return parser
+
+
+def generate_agent_token() -> tuple[str, str]:
+    """A new agent token and its SHA-256 hex digest (for FAMILYWALL_AGENT_<N>_TOKEN_SHA256)."""
+    import hashlib
+    import secrets
+
+    from .auth.provider import AGENT_TOKEN_PREFIX
+
+    token = f"{AGENT_TOKEN_PREFIX}{secrets.token_urlsafe(32)}"
+    return token, hashlib.sha256(token.encode()).hexdigest()
 
 
 def main(argv: list[str] | None = None) -> int:
@@ -31,6 +46,12 @@ def main(argv: list[str] | None = None) -> int:
         Exit code.
     """
     args = build_parser().parse_args(argv)
+    if args.command == "agent-token":
+        # The token goes only to the agent; configure only the digest.
+        token, digest = generate_agent_token()
+        print(f"token={token}")
+        print(f"sha256={digest}")
+        return 0
     if args.command != "serve":
         build_parser().print_help()
         return 0

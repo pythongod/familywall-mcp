@@ -507,3 +507,65 @@ async def test_hosted_app_tool_call_isolation_by_subject(tmp_path: Path) -> None
     assert status_alice["family_name"] == "Alice's Family"
     assert status_bob["family_name"] == "Bob's Family"
     assert status_alice["family_name"] != status_bob["family_name"]
+
+
+@pytest.mark.asyncio
+async def test_hosted_app_accepts_a_read_only_agent_token(tmp_path: Path) -> None:
+    """A configured agent token works at the real ``/mcp`` endpoint without any
+    OAuth flow, acts as its configured user, cannot write, and an unknown
+    agent token is rejected with 401."""
+    import hashlib
+
+    token = "fwa_integration-test-agent-token"
+    base = _hosted_config(tmp_path / "hosted.sqlite3")
+    config = base.model_copy(
+        update={
+            "enable_writes": True,
+            "agents": AppConfig.from_env(
+                {
+                    "FAMILYWALL_MODE": "hosted",
+                    "FAMILYWALL_PUBLIC_URL": "https://mcp.example.invalid",
+                    "FAMILYWALL_AUTH_SECRET_KEY": "x" * 32,
+                    "FAMILYWALL_USER_1_MCP_USERNAME": "bob",
+                    "FAMILYWALL_USER_1_MCP_PASSWORD": "bob-mcp-pass",
+                    "FAMILYWALL_USER_1_FW_EMAIL": "bob@example.com",
+                    "FAMILYWALL_USER_1_FW_PASSWORD": "bob-fw-pass",
+                    "FAMILYWALL_AGENT_1_NAME": "hermes",
+                    "FAMILYWALL_AGENT_1_TOKEN_SHA256": hashlib.sha256(token.encode()).hexdigest(),
+                    "FAMILYWALL_AGENT_1_SUBJECT": "bob",
+                }
+            ).agents,
+        }
+    )
+    hosted = build_hosted_app(config)
+    await hosted.startup()
+    upstream = _FakeFamilyWallUpstream()
+
+    async with hosted.app.router.lifespan_context(hosted.app):
+        transport = httpx.ASGITransport(app=hosted.app)
+        async with httpx.AsyncClient(transport=transport, base_url=config.public_url) as http:
+            with respx.mock:
+                respx.post(f"{config.familywall_base_url}/api/log2in").mock(
+                    side_effect=upstream.login_callback
+                )
+                respx.post(f"{config.familywall_base_url}/api/accgetallfamily").mock(
+                    side_effect=upstream.accgetallfamily_callback
+                )
+                status = await _call_tool_via_mcp(http, token, "get_connection_status", {})
+                refused = await _call_tool_via_mcp(
+                    http, token, "set_list_item_checked", {"item_id": "task/1", "checked": True}
+                )
+            unknown = await http.post(
+                "/mcp",
+                json={"jsonrpc": "2.0", "id": 1, "method": "ping"},
+                headers={
+                    "Authorization": "Bearer fwa_not-configured",
+                    "Accept": "application/json, text/event-stream",
+                },
+            )
+
+    await hosted.cleanup()
+
+    assert status["family_name"] == "Bob's Family"
+    assert refused["error_code"] == "read_only_token"
+    assert unknown.status_code == 401

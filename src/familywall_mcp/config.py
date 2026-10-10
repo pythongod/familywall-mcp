@@ -18,6 +18,7 @@ from .models import Principal
 # general multi-tenant service; a generous-but-bounded cap keeps a typo'd
 # gap-free sequence from scanning indefinitely.
 MAX_HOSTED_USERS = 20
+MAX_AGENTS = 20
 
 _USERNAME_RE = re.compile(r"^[A-Za-z0-9._-]{1,100}$")
 
@@ -55,6 +56,25 @@ class HostedUser(BaseModel):
         return value
 
 
+class AgentToken(BaseModel):
+    """A static bearer token for an automated client (an agent) in hosted mode.
+
+    Agents cannot complete the interactive OAuth login, so each one gets its
+    own long random token instead. Only the token's SHA-256 digest is
+    configured (FAMILYWALL_AGENT_<N>_TOKEN_SHA256); the token itself is shown
+    once when generated and never stored by this service. The token acts as
+    the configured hosted user ``subject`` and is read-only unless ``writes``
+    is set.
+    """
+
+    model_config = ConfigDict(extra="forbid", frozen=True)
+
+    name: str = Field(min_length=1, max_length=64, pattern=r"^[A-Za-z0-9_.-]+$")
+    token_sha256: str = Field(pattern=r"^[0-9a-f]{64}$", repr=False)
+    subject: str = Field(min_length=1, max_length=100)
+    writes: bool = False
+
+
 class AppConfig(BaseModel):
     """Application settings. Construct with ``from_env`` to load environment safely."""
 
@@ -71,6 +91,7 @@ class AppConfig(BaseModel):
     familywall_password: SecretStr | None = Field(default=None, repr=False)
     enable_writes: bool = False
     hosted_users: tuple[HostedUser, ...] = ()
+    agents: tuple[AgentToken, ...] = ()
     allowed_redirect_uri_hosts: frozenset[str] = frozenset()
 
     @field_validator("public_url")
@@ -163,6 +184,27 @@ class AppConfig(BaseModel):
                         )
                     )
                 seen.add(normalized)
+            names: set[str] = set()
+            digests: set[str] = set()
+            for agent in self.agents:
+                if self.find_hosted_user(agent.subject) is None:
+                    raise ConfigurationError(
+                        ErrorInfo(
+                            "agent_subject_unknown",
+                            f"Agent '{agent.name}' acts as a user that is not configured.",
+                            "Set FAMILYWALL_AGENT_<N>_SUBJECT to a configured MCP username.",
+                        )
+                    )
+                if agent.name.lower() in names or agent.token_sha256 in digests:
+                    raise ConfigurationError(
+                        ErrorInfo(
+                            "agent_duplicate",
+                            "Two configured agents share a name or a token.",
+                            "Give each agent its own name and its own token.",
+                        )
+                    )
+                names.add(agent.name.lower())
+                digests.add(agent.token_sha256)
         elif self.local_subject is None or not self.local_subject.strip():
             raise ConfigurationError(
                 ErrorInfo(
@@ -191,6 +233,7 @@ class AppConfig(BaseModel):
             "familywall_password": values.get("FAMILYWALL_PASSWORD"),
             "enable_writes": values.get("FAMILYWALL_ENABLE_WRITES", "false"),
             "hosted_users": _parse_hosted_users(values),
+            "agents": _parse_agents(values),
             "allowed_redirect_uri_hosts": _parse_allowed_redirect_uri_hosts(values),
         }
         try:
@@ -272,6 +315,39 @@ def _parse_hosted_users(values: Mapping[str, str]) -> tuple[dict[str, object], .
             )
         users.append(fields)
     return tuple(users)
+
+
+def _parse_agents(values: Mapping[str, str]) -> tuple[dict[str, object], ...]:
+    """Parse ``FAMILYWALL_AGENT_<N>_*`` variables for N = 1.. up to MAX_AGENTS.
+
+    Numbering is contiguous from 1; the scan stops at the first slot with no
+    fields. NAME, TOKEN_SHA256 and SUBJECT are required; WRITES defaults to
+    false. A partially configured slot raises ConfigurationError.
+    """
+    agents: list[dict[str, object]] = []
+    for index in range(1, MAX_AGENTS + 1):
+        prefix = f"FAMILYWALL_AGENT_{index}_"
+        fields: dict[str, object] = {
+            "name": values.get(f"{prefix}NAME"),
+            "token_sha256": values.get(f"{prefix}TOKEN_SHA256"),
+            "subject": values.get(f"{prefix}SUBJECT"),
+        }
+        present = [name for name, value in fields.items() if value]
+        if not present:
+            break
+        if len(present) != len(fields):
+            missing = sorted(set(fields) - set(present))
+            raise ConfigurationError(
+                ErrorInfo(
+                    "agent_incomplete",
+                    f"{prefix}* is missing required fields: {', '.join(missing)}.",
+                    f"Set all of {prefix}NAME, {prefix}TOKEN_SHA256, {prefix}SUBJECT.",
+                )
+            )
+        fields["token_sha256"] = str(fields["token_sha256"]).strip().lower()
+        fields["writes"] = values.get(f"{prefix}WRITES", "false")
+        agents.append(fields)
+    return tuple(agents)
 
 
 def _parse_allowed_redirect_uri_hosts(values: Mapping[str, str]) -> frozenset[str]:

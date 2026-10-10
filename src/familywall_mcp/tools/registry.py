@@ -11,9 +11,11 @@ from typing import Literal
 from zoneinfo import ZoneInfo
 
 from mcp.server import MCPServer
+from mcp.server.auth.middleware.auth_context import get_access_token
 from mcp.types import ToolAnnotations
 from pydantic import ValidationError
 
+from familywall_mcp.auth.provider import READ_ONLY_SCOPE
 from familywall_mcp.config import AppConfig
 from familywall_mcp.errors import FamilyWallError
 from familywall_mcp.familywall.calendar import (
@@ -470,6 +472,23 @@ class ToolRegistry:
             annotations=ToolAnnotations(read_only_hint=False, destructive_hint=True),
         )(self._delete_calendar_event)
 
+    def _write_refusal(self) -> ErrorResponse | None:
+        """Why a write must be refused before any upstream call, or None to allow it.
+
+        Writes need the server-wide gate, and, in hosted mode, a token without
+        the read-only scope that read-only agent tokens carry.
+        """
+        if not self._config.enable_writes:
+            return _writes_disabled()
+        token = get_access_token()
+        if token is not None and READ_ONLY_SCOPE in token.scopes:
+            return ErrorResponse(
+                error_code="read_only_token",
+                error_message="This client's access is read-only; nothing was changed.",
+                error_recovery="Ask the person to make this change themselves.",
+            )
+        return None
+
     async def _get_connection_status(self) -> ConnectionStatusResponse | ErrorResponse:
         """Get the connection status and authenticated member's timezone.
 
@@ -680,12 +699,8 @@ class ToolRegistry:
             AddListItemResponse on success, or ErrorResponse on failure.
         """
         # Write gate: check if writes are enabled BEFORE any upstream call
-        if not self._config.enable_writes:
-            return ErrorResponse(
-                error_code="writes_disabled",
-                error_message="Write operations are disabled.",
-                error_recovery="Set FAMILYWALL_ENABLE_WRITES=true to enable writes.",
-            )
+        if (refusal := self._write_refusal()) is not None:
+            return refusal
 
         try:
             principal, ctx = await self._context_resolver.resolve()
@@ -754,12 +769,8 @@ class ToolRegistry:
             SetListItemCheckedResponse on success, or ErrorResponse on failure.
         """
         # Write gate: check if writes are enabled BEFORE any upstream call
-        if not self._config.enable_writes:
-            return ErrorResponse(
-                error_code="writes_disabled",
-                error_message="Write operations are disabled.",
-                error_recovery="Set FAMILYWALL_ENABLE_WRITES=true to enable writes.",
-            )
+        if (refusal := self._write_refusal()) is not None:
+            return refusal
 
         try:
             principal, ctx = await self._context_resolver.resolve()
@@ -815,12 +826,8 @@ class ToolRegistry:
             SetListItemAssigneesResponse on success, or ErrorResponse on failure.
         """
         # Write gate: check if writes are enabled BEFORE any upstream call
-        if not self._config.enable_writes:
-            return ErrorResponse(
-                error_code="writes_disabled",
-                error_message="Write operations are disabled.",
-                error_recovery="Set FAMILYWALL_ENABLE_WRITES=true to enable writes.",
-            )
+        if (refusal := self._write_refusal()) is not None:
+            return refusal
 
         try:
             principal, ctx = await self._context_resolver.resolve()
@@ -863,8 +870,8 @@ class ToolRegistry:
         idempotency_key: str | None = None,
     ) -> ListWriteResponse | ErrorResponse:
         """Change a list item's text. Zero upstream calls when writes are disabled."""
-        if not self._config.enable_writes:
-            return _writes_disabled()
+        if (refusal := self._write_refusal()) is not None:
+            return refusal
         return await self._list_edit(
             lambda service, principal, op_id, family_id: service.update_item_text(
                 principal, item_id, text, op_id, self._receipt_repository, family_id
@@ -879,8 +886,8 @@ class ToolRegistry:
         idempotency_key: str | None = None,
     ) -> ListWriteResponse | ErrorResponse:
         """Delete one list item. Zero upstream calls when writes are disabled."""
-        if not self._config.enable_writes:
-            return _writes_disabled()
+        if (refusal := self._write_refusal()) is not None:
+            return refusal
         return await self._list_edit(
             lambda service, principal, op_id, family_id: service.delete_item(
                 principal, item_id, expected_text, op_id, self._receipt_repository, family_id
@@ -895,8 +902,8 @@ class ToolRegistry:
         idempotency_key: str | None = None,
     ) -> ListWriteResponse | ErrorResponse:
         """Delete a whole list. Zero upstream calls when writes are disabled."""
-        if not self._config.enable_writes:
-            return _writes_disabled()
+        if (refusal := self._write_refusal()) is not None:
+            return refusal
         return await self._list_edit(
             lambda service, principal, op_id, family_id: service.delete_list(
                 principal, list_id, expected_name, op_id, self._receipt_repository, family_id
@@ -911,8 +918,8 @@ class ToolRegistry:
         idempotency_key: str | None = None,
     ) -> ListWriteResponse | ErrorResponse:
         """Create a list. Zero upstream calls when writes are disabled."""
-        if not self._config.enable_writes:
-            return _writes_disabled()
+        if (refusal := self._write_refusal()) is not None:
+            return refusal
         list_type = ListType.SHOPPING if kind == "shopping" else ListType.TODOS
         try:
             principal, ctx = await self._context_resolver.resolve()
@@ -944,8 +951,8 @@ class ToolRegistry:
         idempotency_key: str | None = None,
     ) -> ListWriteResponse | ErrorResponse:
         """Move a list item. Zero upstream calls when writes are disabled."""
-        if not self._config.enable_writes:
-            return _writes_disabled()
+        if (refusal := self._write_refusal()) is not None:
+            return refusal
         return await self._list_edit(
             lambda service, principal, op_id, family_id: service.move_item(
                 principal, item_id, target_list_id, op_id, self._receipt_repository, family_id
@@ -1019,8 +1026,8 @@ class ToolRegistry:
             CreateCalendarEventResponse on success, or ErrorResponse on failure.
         """
         # Write gate: check if writes are enabled BEFORE any upstream call
-        if not self._config.enable_writes:
-            return _writes_disabled()
+        if (refusal := self._write_refusal()) is not None:
+            return refusal
 
         try:
             principal, ctx = await self._context_resolver.resolve()
@@ -1137,12 +1144,8 @@ class ToolRegistry:
             ordinary, one-off, timed, editable event on the family calendar).
         """
         # Write gate: check if writes are enabled BEFORE any upstream call
-        if not self._config.enable_writes:
-            return ErrorResponse(
-                error_code="writes_disabled",
-                error_message="Write operations are disabled.",
-                error_recovery="Set FAMILYWALL_ENABLE_WRITES=true to enable writes.",
-            )
+        if (refusal := self._write_refusal()) is not None:
+            return refusal
 
         try:
             local_day = date_.fromisoformat(date)
@@ -1205,8 +1208,8 @@ class ToolRegistry:
 
         If writes are disabled, returns an error response with zero upstream calls.
         """
-        if not self._config.enable_writes:
-            return _writes_disabled()
+        if (refusal := self._write_refusal()) is not None:
+            return refusal
 
         try:
             principal, ctx = await self._context_resolver.resolve()
@@ -1265,8 +1268,8 @@ class ToolRegistry:
 
         If writes are disabled, returns an error response with zero upstream calls.
         """
-        if not self._config.enable_writes:
-            return _writes_disabled()
+        if (refusal := self._write_refusal()) is not None:
+            return refusal
 
         try:
             on_date = _parse_date(date)

@@ -57,6 +57,9 @@ if TYPE_CHECKING:
     from familywall_mcp.config import AppConfig
 
 DEFAULT_SCOPE = "familywall"
+READ_ONLY_SCOPE = "familywall:read-only"
+"""Carried by agent tokens without write permission; every write tool refuses it."""
+AGENT_TOKEN_PREFIX = "fwa_"
 
 ACCESS_TOKEN_TTL_SECONDS = 60 * 60
 REFRESH_TOKEN_TTL_SECONDS = 30 * 24 * 60 * 60
@@ -284,6 +287,8 @@ class FamilyWallAuthProvider(
         )
 
     async def load_access_token(self, token: str) -> AccessToken | None:
+        if token.startswith(AGENT_TOKEN_PREFIX):
+            return self._load_agent_token(token)
         row = await self._store.get_access_token(token)
         if row is None:
             return None
@@ -294,6 +299,30 @@ class FamilyWallAuthProvider(
             expires_at=int(row["expires_at"]) if row["expires_at"] else None,
             resource=row["resource"],
             subject=row["subject"],
+        )
+
+    def _load_agent_token(self, token: str) -> AccessToken | None:
+        """Match a static agent token against the configured digests.
+
+        Agent tokens never expire and cannot be revoked over OAuth; removing
+        the agent's configuration revokes it. Every configured digest is
+        compared in constant time.
+        """
+        digest = hashlib.sha256(token.encode()).hexdigest()
+        match = None
+        for agent in self._config.agents:
+            if hmac.compare_digest(agent.token_sha256, digest):
+                match = agent
+        if match is None:
+            return None
+        scopes = [DEFAULT_SCOPE] if match.writes else [DEFAULT_SCOPE, READ_ONLY_SCOPE]
+        return AccessToken(
+            token=token,
+            client_id=f"agent:{match.name}",
+            scopes=scopes,
+            expires_at=None,
+            resource=f"{self._public_url}/mcp",
+            subject=match.subject,
         )
 
     async def revoke_token(self, token: AccessToken | RefreshToken) -> None:

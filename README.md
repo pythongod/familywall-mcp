@@ -387,6 +387,23 @@ login page; sign in with one of the `FAMILYWALL_USER_<N>_MCP_USERNAME` /
 `MCP_PASSWORD` pairs from `.env` and authorize the connector. The assistant
 can now call the FamilyWall tools as that person.
 
+### 7. Optional: agents
+
+Automated clients (agents, bots) usually cannot complete an interactive OAuth
+login. Give each one its own static bearer token instead:
+
+```bash
+familywall-mcp agent-token   # prints token=… and sha256=…
+```
+
+Configure only the digest (`FAMILYWALL_AGENT_<N>_NAME`, `_TOKEN_SHA256`,
+`_SUBJECT`, optional `_WRITES`) and hand the token to the agent, which sends
+it as `Authorization: Bearer <token>` to `https://your-domain.com/mcp`. An
+agent acts as the configured user `SUBJECT`, is **read-only** unless
+`_WRITES=true` (write tools then answer `read_only_token` without contacting
+FamilyWall), never expires, and is revoked by removing its block and
+restarting.
+
 ## Environment variables
 
 See `.env.example` for the full, commented list. In short:
@@ -404,6 +421,7 @@ See `.env.example` for the full, commented list. In short:
 | `FAMILYWALL_AUTH_SECRET_KEY` | hosted | Random ≥32-character string for signing cookies/CSRF tokens |
 | `FAMILYWALL_ALLOWED_REDIRECT_URI_HOSTS` | hosted | Comma-separated hosts an OAuth client may redirect to (`claude.ai,chatgpt.com`) |
 | `FAMILYWALL_USER_<N>_MCP_USERNAME` / `_MCP_PASSWORD` / `_FW_EMAIL` / `_FW_PASSWORD` | hosted | One block per invited family member (up to 20) |
+| `FAMILYWALL_AGENT_<N>_NAME` / `_TOKEN_SHA256` / `_SUBJECT` / `_WRITES` | hosted | One block per agent token (up to 20); read-only unless `_WRITES=true` |
 
 ## Known limitations
 
