@@ -83,11 +83,14 @@ class FamilyWallSession:
         )
 
         try:
-            response = await self._http_client.post(
+            # Sent without any cookie: the injected client is shared, and httpx
+            # would otherwise attach a JSESSIONID from an earlier login, which
+            # makes FamilyWall reuse that session and set no new cookie.
+            response = await self._send(
                 url,
-                content=self._encode_form(fields),
-                headers={"Content-Type": "application/x-www-form-urlencoded; charset=UTF-8"},
-                timeout=timeout,
+                fields,
+                {"Content-Type": "application/x-www-form-urlencoded; charset=UTF-8"},
+                timeout,
             )
         except httpx.TimeoutException as exc:
             raise TransportError(
@@ -160,6 +163,28 @@ class FamilyWallSession:
         self._jsessionid = jsessionid
         self._token_csrf = token_csrf
 
+    async def _send(
+        self,
+        url: str,
+        fields: Mapping[str, str],
+        headers: dict[str, str],
+        timeout: httpx.Timeout,
+    ) -> httpx.Response:
+        """POST without the client's cookie jar.
+
+        ``AsyncClient.post`` merges the client's stored cookies into every
+        request; ``send`` with a hand-built request does not. The jar still
+        records response cookies, but nothing here reads it.
+        """
+        request = httpx.Request(
+            "POST",
+            url,
+            content=self._encode_form(fields),
+            headers=headers,
+            extensions={"timeout": timeout.as_dict()},
+        )
+        return await self._http_client.send(request)
+
     async def call(
         self,
         endpoint: str,
@@ -205,21 +230,19 @@ class FamilyWallSession:
             connect=self._connect_timeout,
         )
 
-        # Request carries JSESSIONID; the live probe confirmed JSESSIONID alone
-        # is sufficient (AWSALB/AWSALBCORS from login are harmless if present in
-        # the client's cookie jar).
-        cookies = {"JSESSIONID": self._jsessionid}
-
+        # The live probe confirmed JSESSIONID alone is sufficient. It is set as
+        # an explicit Cookie header so the shared client's cookie jar, which may
+        # hold another session's JSESSIONID, is never consulted.
         try:
-            response = await self._http_client.post(
+            response = await self._send(
                 url,
-                content=self._encode_form(form_fields),
-                headers={
+                form_fields,
+                {
                     "Content-Type": "application/x-www-form-urlencoded; charset=UTF-8",
                     "tokencsrf": self._token_csrf,
+                    "Cookie": f"JSESSIONID={self._jsessionid}",
                 },
-                cookies=cookies,
-                timeout=timeout,
+                timeout,
             )
         except httpx.TimeoutException as exc:
             raise TransportError(
