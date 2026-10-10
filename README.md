@@ -49,20 +49,26 @@ a migrated database.
 
 ## What it does
 
-Ten MCP tools are exposed today:
+Sixteen MCP tools are exposed today:
 
 | Tool | Type | Description |
 | --- | --- | --- |
 | `get_connection_status` | read | Connection state, family name, member count, resolved timezone, whether writes are enabled |
 | `list_shopping_lists` | read | Every shopping/todo list accessible to the authenticated member |
 | `get_list_items` | read | Items in a specific list, with checked state and who it's assigned to |
-| `get_week_overview` | read | A timezone-aware week of calendar events (Monday- or Sunday-start), with recurrence already expanded, and who each event is assigned to |
+| `get_week_overview` | read | A timezone-aware week of calendar events (Monday- or Sunday-start), with recurrence already expanded, local times, location, description, reminders and who each event is assigned to |
+| `get_calendar_events` | read | Events for one day or an inclusive range of up to 62 days, grouped by local day, with the same details |
 | `list_family_members` | read | The family's members by display name and first name, and which one is you (never account IDs) |
 | `add_list_item` | write | Add an item to a list, assigned to everyone or to named members in the same call, with an idempotency key so retries don't create duplicates |
 | `set_list_item_checked` | write | Mark a list item checked or unchecked (explicit target state, not a toggle) |
 | `set_list_item_assignees` | write | Change only who an existing list item is assigned to; nothing else about the item changes |
-| `create_calendar_event` | write | Add a timed, one-off event to the family calendar, assigned to everyone or to named members, and confirm it by reading it back |
+| `update_list_item` | write | Change a list item's text; its checked state, list, category and due date are kept |
+| `delete_list_item` | write | Delete one list item; requires its current text as confirmation, because there is no undo |
+| `delete_list` | write | Delete a whole list and its items; requires its current name as confirmation; built-in lists are refused |
+| `create_calendar_event` | write | Add a timed or all-day, one-off event to the family calendar, assigned to everyone or to named members, with the member's own default reminder unless reminders are given, and confirm it by reading it back |
 | `set_calendar_event_attendees` | write | Change only who an existing, ordinary, one-off, timed family-calendar event is assigned to, and confirm nothing else about it changed |
+| `update_calendar_event` | write | Change the title, time, location, description or reminders of a single, non-recurring event; only the given fields change |
+| `delete_calendar_event` | write | Delete a single, non-recurring event; refuses anything in a recurring series |
 
 A few things worth knowing about how these behave:
 
@@ -90,19 +96,24 @@ A few things worth knowing about how these behave:
   carries no list ID, so this server enforces that check itself), sends one
   partial update, and confirms by reading the item back: any field other than
   the assignment that changed is reported as `mismatched`, naming it.
-- **`create_calendar_event` is deliberately narrow.** It creates one timed,
-  non-recurring event. `assigned_to` takes member names exactly as
+- **`create_calendar_event` is deliberately narrow.** It creates one timed or
+  all-day, non-recurring event. `assigned_to` takes member names exactly as
   `list_family_members` shows them; omit it, or pass an empty list, to assign
   everyone in the family — that is the default, a change from earlier
   versions that assigned only the signed-in member. An unknown name triggers
-  one refresh of the cached family list before failing. The event gets
-  FamilyWall's own default 30-minute reminder. Times are local to your
-  FamilyWall timezone unless you pass another `timezone` or an explicit offset;
-  a local time skipped or repeated by a daylight-saving change is refused.
-  All-day and recurring events, and deleting events, are not supported yet.
-  The outcome is `confirmed` only when a readback matches the request exactly
-  (including the attendees and the reminder); `mismatched` means the event
-  exists but differs.
+  one refresh of the cached family list before failing. Without `reminders`
+  the event gets what the FamilyWall apps would give it: the creating member's
+  own default reminder (read from their FamilyWall settings; members of one
+  family can differ, e.g. one day versus 30 minutes) for a timed event, and a
+  reminder at the start of the day for an all-day one. `reminders` takes values
+  like `"30 minutes"`, `"2 hours"` or `"1 day"`; an empty list means none.
+  Times are local to your FamilyWall timezone unless you pass another
+  `timezone` or an explicit offset; a local time skipped or repeated by a
+  daylight-saving change is refused. `end` defaults to one hour after `start`;
+  for an all-day event `start` and `end` are dates and `end` is the inclusive
+  last day. Recurring events are not supported. The outcome is `confirmed`
+  only when a readback matches the request exactly (including the attendees
+  and the reminders); `mismatched` means the event exists but differs.
 - **`set_calendar_event_attendees` changes only who a timed, one-off event is
   assigned to.** `event_id` is the `occurrence_id` `get_week_overview` returns,
   and `date` is that event's local date in your FamilyWall timezone.
@@ -114,7 +125,16 @@ A few things worth knowing about how these behave:
   and is `confirmed` only when a readback shows the new attendees and every
   other field (title, time, zone, location, description, recurrence, calendar,
   reminder) unchanged; `mismatched` means something else also changed.
-- There is no delete or move tool yet, and item `quantity` cannot be read back
+- **`update_calendar_event` and `delete_calendar_event` touch single events
+  only.** Before writing, both ask FamilyWall which options it offers for the
+  event and refuse anything but a plain single event, so a series is never
+  changed or removed by accident. `update_calendar_event` is partial: fields
+  you leave out (including attendees and, unless given, reminders) are kept;
+  `reminders` replaces the whole list. Deleting needs the event's local day.
+- **List deletes need confirmation.** `delete_list_item` and `delete_list`
+  require the item's current text or the list's current name; a mismatch
+  deletes nothing. FamilyWall has no undo.
+- There is no move tool for list items yet, and item `quantity` cannot be read back
   (FamilyWall's API doesn't return it).
 - **Assignment is shown by name, never by account ID.** `get_week_overview` and
   `get_list_items` report `assigned_to` (names), `assigned_to_everyone`, and an

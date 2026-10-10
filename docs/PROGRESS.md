@@ -5,7 +5,8 @@ outputs of the last completed row, and continue at the first row that is not
 `done`. See [implementation plan](implementation-plan.md) and
 [task cards](tasks.md).
 
-Current branch: `claude/hosted-oauth-multiuser`.
+Current branch: `claude/integrate-upstream-0.2` (0.2.0 plus the single-event
+calendar and list-edit extensions below).
 
 ## Delivery target for this pass
 
@@ -41,6 +42,7 @@ custom connector over HTTPS; see compatibility table below.
 | 09E | `set_calendar_event_attendees`: narrow attendees-only update, refusing unsafe events before any write | `familywall/calendar.py`, `services/calendar.py`, `tools/registry.py`; [handoff](handoffs/09e-set-event-attendees.md) | **done**: 524 passing (E1–E13); live-verified 2026-09-25 in slice G |
 | 09F | List assignment: single-call `taskcreate2` `add_list_item` (supersedes create-then-move, [ADR 0003](decisions/0003-single-call-add.md)) and the new `set_list_item_assignees` | `familywall/lists.py`, `services/lists.py`, `models.py`, `tools/registry.py`; [handoff](handoffs/09f-list-assignment.md) | **done**: 518 passing (F1–F14); live-verified 2026-09-25 in slice G, including everyone on `taskcreate2` |
 | 09G | Live acceptance of every brief 09 tool | [handoff](handoffs/09g-live-acceptance.md) | **done 2026-09-25**: all new and changed tools `confirmed` on disposable data; nothing left behind |
+| — | **Single-event calendar and list-edit extensions, merged onto 0.2.0**: `get_calendar_events` (ranges up to 62 days, local times, location, description, reminders); `update_calendar_event` (partial) and `delete_calendar_event`, both refusing anything `evtupdateoption`/`evtdeleteoption` reports as part of a series; all-day events and reminders on `create_calendar_event`, defaulting to the creating member's own setting (`settingsgetperfamily`) instead of a fixed 30 minutes; `update_list_item`, `delete_list_item` and `delete_list` with name confirmation; localized names for the built-in lists; `set_list_item_checked` replays an `unknown` receipt as `unknown` | `familywall/calendar.py`, `services/calendar.py`, `services/calendar_writes.py`, `services/list_edits.py`, `services/lists.py`, `models.py`, `tools/registry.py` | **done**: 712 passing, full check suite green; live-verified 2026-10-10 on disposable events and a disposable list (timed and all-day create `confirmed` with attendees and reminders, partial update, reminder replace/clear, attendees switch, item edit/delete, delete confirmation, list delete; nothing left behind) |
 | P7 | Acceptance and release | — | not started |
 
 ## What 02P settled, and what it changed
@@ -102,14 +104,12 @@ FAMILYWALL_PASSWORD=<account password>
 FAMILYWALL_ENABLE_WRITES=false
 ```
 
-Then `uv run familywall-mcp serve`, which speaks MCP over stdio. Seven tools are
-exposed: `get_connection_status`, `list_shopping_lists`, `get_list_items`,
-`get_week_overview`, `add_list_item`, `set_list_item_checked` and
-`create_calendar_event`.
+Then `uv run familywall-mcp serve`, which speaks MCP over stdio. Sixteen tools
+are exposed; the README lists them.
 
 **The write gate is off by default and must stay off until a live write check
-has been run deliberately.** With it off, the three write tools are still listed
-but refuse before any upstream request with `writes_disabled`.
+has been run deliberately.** With it off, the write tools are still listed but
+refuse before any upstream request with `writes_disabled`.
 
 ### Live verification, 2026-09-14
 
@@ -155,10 +155,27 @@ Recorded so they are not quietly dropped:
   check and uncheck both took effect, confirmed by readback, with an explicit
   `false` honoured), but its returned payload was never inspected. Low value to
   close: the service re-reads the list to confirm state either way.
-- Calendar writes: whether `evtupdate` keeps a non-empty `where`/`description`
-  it was not sent, `evtupdate` on an all-day event, and anything recurring.
+- Calendar writes: `evtupdate` on an all-day event, and anything recurring
+  (both refused or untested; a kept `where`/`description` is verified).
 - Multi-family discovery shape — the probe account has one family, so the
   single-family refusal must fail closed on anything unexpected.
+
+## Backlog
+
+- **Recurring events (investigated 2026-10-10, not built).** The public web
+  bundle registers `evtdelete(option, eventId)` and `evtupdate(option, …)`, and
+  the web app's dialogs offer "only this event" (`OnlyOne`), "this and all
+  following" (`OnlyAfter`) and "all" (`All`); `evtupdateoption` and
+  `evtdeleteoption` already return those options per occurrence (live-verified
+  2026-09-29). Next step would be a live spike on a disposable weekly test
+  series: `evtdelete option=OnlyOne` on one occurrence, confirm the siblings
+  remain and the index shows up in `recurrencyDeletedOccurence`, then the same
+  for `evtupdate`. Creating series (`recurrency`, `recurrencyInterval`,
+  `byDay`, `byMonthDay`, `recurrencyEndDate`) is a separate, later step.
+- **Low priority:** a create-list tool (`taskcreatelist` is live-verified, used
+  only by tests so far) and a move-item tool (`taskmove` is live-verified).
+- **Upstream:** whether to propose these extensions to `ryanhunt/familywall-mcp`
+  as a PR is open.
 
 ## Resume instructions
 

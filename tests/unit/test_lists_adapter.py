@@ -828,7 +828,7 @@ class TestSystemListDisplayNames:
         """The default shopping list's untranslated key becomes its UI name."""
         payload = [
             {
-                "metaId": "taskList/8860021_8440036",
+                "metaId": "taskList/1000001_2000036",
                 "name": "SYS-CAT-SHOPPINGLIST",
                 "taskListType": "SHOPPING_LIST",
                 "systemId": "-10",
@@ -836,14 +836,14 @@ class TestSystemListDisplayNames:
         ]
         lists = parse_list_summaries(payload)
         assert lists[0].name == "Einkaufen 🛒"
-        assert lists[0].list_id == "taskList/8860021_8440036"
+        assert lists[0].list_id == "taskList/1000001_2000036"
         assert lists[0].system_id == "-10"
 
     def test_system_todo_list_gets_display_name(self) -> None:
         """The default to-do list's untranslated key becomes its UI name."""
         payload = [
             {
-                "metaId": "taskList/8860021_8440037",
+                "metaId": "taskList/1000001_2000037",
                 "name": "SYS-CAT-TODOS",
                 "taskListType": "TODOS",
                 "systemId": "-11",
