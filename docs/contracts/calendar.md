@@ -404,12 +404,46 @@ events and sets reminders. All were live-verified against a real account
 
 ### Delete safety
 
-`option=All` is the only documented option and plausibly removes a whole series,
-so the client looks the event up on its local day first, asks `evtdeleteoption`
-and refuses before any delete unless it returns exactly `["All"]`, or when `recurrency` is not `NONE`, `recurrencyExceptionOfId` is present, or
-`eventMasterId` differs from `eventId`. Checked read-only against 98 real events:
-all 58 series occurrences are refused and only the 40 single events are eligible.
-Deleting a series occurrence live was deliberately not attempted.
+`option=All` on a series occurrence removes the whole series, so the client
+looks the event up on its local day first and treats it as a single event only
+when `recurrency` is `NONE`, no `recurrencyExceptionOfId` is present,
+`eventMasterId` equals `eventId`, and `evtdeleteoption` returns exactly
+`["All"]`. Checked read-only against 98 real events: all 58 series occurrences
+are refused as single events and only the 40 single events are eligible.
+
+### Single occurrences of a series (live evidence, 2026-10-10)
+
+A spike on a disposable weekly test series of three occurrences, then the tools
+themselves, established:
+
+- **Creating a series:** `recurrency=WEEKLY`, `recurrencyInterval=1`, empty
+  `byDay`/`byMonthDay` and a `recurrencyEndDate`; the server derives
+  `BYDAY` from the start and `UNTIL` from the end date
+  (`FREQ=WEEKLY;UNTIL=…;INTERVAL=1;BYDAY=MO`). Occurrence ids are the master
+  id plus `_<index>`.
+- **Options:** `evtdeleteoption` offers `["All", "OnlyAfter", "OnlyOne"]` for a
+  middle occurrence; `evtupdateoption` offered `["All", "OnlyOne"]` for the last.
+- **`evtdelete option=OnlyOne eventId.0=<occurrence>`** removes exactly that
+  occurrence; the remaining occurrences carry its index in
+  `recurrencyDeletedOccurence` and its instant in `exdate`, visible at once in
+  the same and in a fresh session.
+- **`evtupdate option=OnlyOne metaId=<occurrence>`** with only the changed
+  fields turns that occurrence into its own event: a new `eventId` with
+  `recurrency=NONE` and `recurrencyExceptionOfId=<master>`, carrying the change;
+  the rest of the series is unchanged. Updating the last remaining occurrence
+  this way left the master as a single event (`recurrency=NONE`).
+- `option=All` on the master deletes the series, including its exceptions'
+  link (each exception was then deleted on its own in cleanup).
+
+`delete_calendar_event` and `update_calendar_event` use `OnlyOne` only when the
+caller passes `only_this_occurrence=true`, the event is a plain occurrence (not
+an exception) and the server offers `OnlyOne`; the update follows the
+occurrence to its new id for the confirming re-read. `OnlyAfter` and whole-series
+writes are never sent.
+
+**All-day updates need `allDay=true`.** An `evtupdate` that moves an all-day
+event with only `startDate`/`endDate` stores it as a timed event (live,
+2026-10-10); sending `allDay=true` with the new bounds keeps it all-day.
 
 `$empty` appears to be a sentinel for an omitted value; its meaning is
 `source-only`.

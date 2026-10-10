@@ -23,7 +23,7 @@ from familywall_mcp.familywall.calendar import (
     typed_reminders,
 )
 from familywall_mcp.familywall.discovery import DiscoveredFamily
-from familywall_mcp.familywall.lists import ListItem
+from familywall_mcp.familywall.lists import ListItem, ListType
 from familywall_mcp.interfaces import ReceiptRepository
 from familywall_mcp.models import DomainModel, Principal
 from familywall_mcp.services.calendar import (
@@ -172,10 +172,12 @@ class SetListItemAssigneesResponse(DomainModel):
 
 
 class ListWriteResponse(DomainModel):
-    """Response from update_list_item, delete_list_item and delete_list."""
+    """Response from the list edit, move, create and delete tools."""
 
     family_name: str
     outcome: str
+    list_id: str | None = None
+    """For create_list: the new list's id."""
 
 
 class CreateCalendarEventResponse(DomainModel):
@@ -379,6 +381,26 @@ class ToolRegistry:
         )(self._delete_list)
 
         server.tool(
+            name="create_list",
+            description=(
+                "Create a new, empty list with the given name. kind is 'todo' "
+                "(default) or 'shopping'. Returns the new list_id. Pass an "
+                "idempotency_key so a retry cannot create a duplicate list."
+            ),
+            annotations=ToolAnnotations(read_only_hint=False, destructive_hint=False),
+        )(self._create_list)
+
+        server.tool(
+            name="move_list_item",
+            description=(
+                "Move a list item, by its item_id, to another list (target_list_id "
+                "from list_shopping_lists). Its text, checked state and everything "
+                "else stay as they are."
+            ),
+            annotations=ToolAnnotations(read_only_hint=False, destructive_hint=False),
+        )(self._move_list_item)
+
+        server.tool(
             name="create_calendar_event",
             description=(
                 "Create one non-recurring event on the family calendar. assigned_to "
@@ -422,15 +444,17 @@ class ToolRegistry:
         server.tool(
             name="update_calendar_event",
             description=(
-                "Change the title, time, location or description of a single, "
-                "non-recurring calendar event, by its occurrence_id. Only the given "
-                "fields change; reminders, attendees and everything else stay as they "
-                "are. For a timed event give start/end as local 'YYYY-MM-DDTHH:MM'; "
-                "for an all-day event as 'YYYY-MM-DD'. A new start without a new end "
-                "moves the event and keeps its length. An empty string clears the "
-                "location or description. reminders replaces all reminders (values like "
-                "'30 minutes', '1 day'; an empty list removes them). Events in a "
-                "recurring series are refused without being touched."
+                "Change the title, time, location, description or reminders of a "
+                "calendar event, by its occurrence_id. Only the given fields change; "
+                "attendees and everything else stay as they are. For a timed event give "
+                "start/end as local 'YYYY-MM-DDTHH:MM'; for an all-day event as "
+                "'YYYY-MM-DD'. A new start without a new end moves the event and keeps "
+                "its length. An empty string clears the location or description. "
+                "reminders replaces all reminders (values like '30 minutes', '1 day'; an "
+                "empty list removes them). An occurrence of a recurring series is "
+                "refused unless only_this_occurrence=true, which changes just that "
+                "occurrence (it becomes its own event with a new event_id, returned); "
+                "the rest of the series is never changed."
             ),
             annotations=ToolAnnotations(read_only_hint=False, destructive_hint=False),
         )(self._update_calendar_event)
@@ -438,11 +462,10 @@ class ToolRegistry:
         server.tool(
             name="delete_calendar_event",
             description=(
-                "Delete a single, non-recurring calendar event. Takes the event's "
-                "occurrence_id from get_week_overview and the day it is on "
-                "('YYYY-MM-DD'). Events that belong to a recurring series are refused "
-                "without being touched, because the delete could remove the entire "
-                "series."
+                "Delete a calendar event. Takes the event's occurrence_id from "
+                "get_week_overview and the day it is on ('YYYY-MM-DD'). An occurrence of "
+                "a recurring series is refused unless only_this_occurrence=true, which "
+                "deletes just that occurrence; a whole series is never deleted."
             ),
             annotations=ToolAnnotations(read_only_hint=False, destructive_hint=True),
         )(self._delete_calendar_event)
@@ -881,6 +904,55 @@ class ToolRegistry:
             idempotency_key,
         )
 
+    async def _create_list(
+        self,
+        name: str,
+        kind: Literal["todo", "shopping"] = "todo",
+        idempotency_key: str | None = None,
+    ) -> ListWriteResponse | ErrorResponse:
+        """Create a list. Zero upstream calls when writes are disabled."""
+        if not self._config.enable_writes:
+            return _writes_disabled()
+        list_type = ListType.SHOPPING if kind == "shopping" else ListType.TODOS
+        try:
+            principal, ctx = await self._context_resolver.resolve()
+            service = ListEditService(write_transport(self._session_pool, principal))
+            result = await service.create_list(
+                principal,
+                name,
+                list_type,
+                idempotency_key or str(uuid.uuid4()),
+                self._receipt_repository,
+                ctx.family_context.family_id,
+            )
+            return ListWriteResponse(
+                family_name=ctx.discovered_family.name,
+                outcome=result.outcome.value,
+                list_id=result.list_id,
+            )
+        except FamilyWallError as exc:
+            return ErrorResponse(
+                error_code=exc.info.code,
+                error_message=exc.info.message,
+                error_recovery=exc.info.recovery,
+            )
+
+    async def _move_list_item(
+        self,
+        item_id: str,
+        target_list_id: str,
+        idempotency_key: str | None = None,
+    ) -> ListWriteResponse | ErrorResponse:
+        """Move a list item. Zero upstream calls when writes are disabled."""
+        if not self._config.enable_writes:
+            return _writes_disabled()
+        return await self._list_edit(
+            lambda service, principal, op_id, family_id: service.move_item(
+                principal, item_id, target_list_id, op_id, self._receipt_repository, family_id
+            ),
+            idempotency_key,
+        )
+
     async def _list_edit(
         self,
         operation: Callable[[ListEditService, Principal, str, str], Awaitable[ListWriteResult]],
@@ -1126,9 +1198,10 @@ class ToolRegistry:
         location: str | None = None,
         description: str | None = None,
         reminders: list[str] | None = None,
+        only_this_occurrence: bool = False,
         idempotency_key: str | None = None,
     ) -> CalendarEventWriteResponse | ErrorResponse:
-        """Change fields of one single, non-recurring family calendar event.
+        """Change fields of one family calendar event, or of one series occurrence.
 
         If writes are disabled, returns an error response with zero upstream calls.
         """
@@ -1162,6 +1235,7 @@ class ToolRegistry:
                 location=location,
                 description=description,
                 reminders=new_reminders,
+                only_this_occurrence=only_this_occurrence,
                 timezone=timezone,
                 operation_id=idempotency_key or str(uuid.uuid4()),
                 receipt_repository=self._receipt_repository,
@@ -1184,9 +1258,10 @@ class ToolRegistry:
         self,
         event_id: str,
         date: str,
+        only_this_occurrence: bool = False,
         idempotency_key: str | None = None,
     ) -> CalendarEventWriteResponse | ErrorResponse:
-        """Delete one single, non-recurring family calendar event.
+        """Delete one family calendar event, or one occurrence of a series.
 
         If writes are disabled, returns an error response with zero upstream calls.
         """
@@ -1209,6 +1284,7 @@ class ToolRegistry:
                 principal,
                 event_id=event_id,
                 on_date=on_date,
+                only_this_occurrence=only_this_occurrence,
                 timezone=ctx.authenticated_member_timezone,
                 operation_id=idempotency_key or str(uuid.uuid4()),
                 receipt_repository=self._receipt_repository,

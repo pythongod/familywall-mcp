@@ -1,4 +1,4 @@
-"""Editing and deleting list items, and deleting whole lists.
+"""Editing, moving and deleting list items, and creating and deleting whole lists.
 
 Every operation first establishes that its target belongs to one of the caller's
 accessible lists: taskupdate2, taskdelete and taskdeletelist carry no family
@@ -29,15 +29,20 @@ from familywall_mcp.errors import (
     UnsupportedConfigurationError,
 )
 from familywall_mcp.familywall.lists import (
+    ListType,
+    build_create_list_fields,
     build_delete_item_fields,
     build_delete_list_fields,
+    build_move_item_fields,
     build_update_item_fields,
+    parse_created_list_id,
 )
 from familywall_mcp.interfaces import ReceiptRepository
 from familywall_mcp.models import DomainModel, OperationReceipt, Principal, ReceiptAction
 from familywall_mcp.services.lists import ListService, ListTransport, WriteOutcome
 
 MAX_ITEM_TEXT_LENGTH = 500
+MAX_LIST_NAME_LENGTH = 200
 RECEIPT_TTL = timedelta(hours=24)
 
 # The request left the process but its effect is unknowable from here.
@@ -45,9 +50,11 @@ _UNCERTAIN_ERRORS = (TransportError, RateLimitedError, InvalidEnvelopeError, Mal
 
 
 class ListWriteResult(DomainModel):
-    """Outcome of a list edit or delete."""
+    """Outcome of a list edit, move, create or delete."""
 
     outcome: WriteOutcome
+    list_id: str | None = None
+    """For a create: the new list's id, when the server named it."""
 
 
 def _invalid(message: str) -> FamilyWallError:
@@ -336,6 +343,180 @@ class ListEditService:
             principal,
             family_id,
             list_id,
+            operation_id,
+            payload_hash,
+            outcome,
+        )
+
+    async def create_list(
+        self,
+        principal: Principal,
+        name: str,
+        list_type: ListType,
+        operation_id: str,
+        receipt_repository: ReceiptRepository,
+        family_id: str,
+    ) -> ListWriteResult:
+        """Create a new, empty shopping or to-do list.
+
+        Returns:
+            CONFIRMED when a re-read lists the new list under its name,
+            ACKNOWLEDGED when the server named the list but the re-read failed or
+            did not show it yet, UNKNOWN when the outcome is unknowable.
+
+        Raises:
+            FamilyWallError: `invalid_item` (no request sent) or
+                `operation_id_conflict`.
+        """
+        _require_operation_id(operation_id)
+        name = name.strip()
+        if len(name) > MAX_LIST_NAME_LENGTH:
+            raise _invalid(f"The name is longer than {MAX_LIST_NAME_LENGTH} characters.")
+        try:
+            fields = build_create_list_fields(name, list_type)
+        except ValueError as exc:
+            raise _invalid(str(exc).capitalize() + ".") from exc
+
+        payload_hash = _hash(fields)
+        replayed = await _replay(
+            "list.create_list", principal, operation_id, payload_hash, receipt_repository
+        )
+        if replayed is not None:
+            return replayed
+
+        await _record(
+            "list.create_list",
+            receipt_repository,
+            principal,
+            family_id,
+            family_id,
+            operation_id,
+            payload_hash,
+            "pending",
+        )
+        try:
+            response = await self.transport.call("taskcreatelist", fields)
+        except _UNCERTAIN_ERRORS:
+            await _record(
+                "list.create_list",
+                receipt_repository,
+                principal,
+                family_id,
+                family_id,
+                operation_id,
+                payload_hash,
+                "unknown",
+            )
+            return ListWriteResult(outcome=WriteOutcome.UNKNOWN)
+
+        list_id = parse_created_list_id(response)
+        if list_id is None:
+            outcome = WriteOutcome.UNKNOWN
+        else:
+            try:
+                lists = await self._lists.list_accessible_lists(principal)
+            except FamilyWallError:
+                outcome = WriteOutcome.ACKNOWLEDGED
+            else:
+                shown = any(lst.list_id == list_id and lst.name == name for lst in lists)
+                outcome = WriteOutcome.CONFIRMED if shown else WriteOutcome.ACKNOWLEDGED
+        result = ListWriteResult(outcome=outcome, list_id=list_id)
+        await _record(
+            "list.create_list",
+            receipt_repository,
+            principal,
+            family_id,
+            family_id,
+            operation_id,
+            payload_hash,
+            "unknown" if outcome is WriteOutcome.UNKNOWN else "succeeded",
+            result,
+        )
+        return result
+
+    async def move_item(
+        self,
+        principal: Principal,
+        item_id: str,
+        target_list_id: str,
+        operation_id: str,
+        receipt_repository: ReceiptRepository,
+        family_id: str,
+    ) -> ListWriteResult:
+        """Move an item to another accessible list.
+
+        Both the item's current list and the target must be accessible; taskmove
+        carries no family scope of its own.
+
+        Returns:
+            CONFIRMED when a re-read finds the item in the target list, UNKNOWN
+            when it does not or the effect is unknowable, ACKNOWLEDGED when the
+            re-read failed.
+
+        Raises:
+            FamilyWallError: `invalid_item` (no request sent) or
+                `operation_id_conflict`.
+            UnsupportedConfigurationError: If the item or the target list is not
+                accessible (no write sent).
+        """
+        _require_operation_id(operation_id)
+        try:
+            fields = build_move_item_fields(item_id, target_list_id)
+        except (ValueError, MalformedPayloadError) as exc:
+            raise _invalid("That is not a list item or list identifier.") from exc
+
+        payload_hash = _hash(fields)
+        replayed = await _replay(
+            "list.move_item", principal, operation_id, payload_hash, receipt_repository
+        )
+        if replayed is not None:
+            return replayed
+
+        source_list_id, _text = await self._locate(principal, item_id)
+        if source_list_id == target_list_id:
+            raise _invalid("The item is already in that list.")
+        accessible = await self._lists.list_accessible_lists(principal)
+        if not any(lst.list_id == target_list_id for lst in accessible):
+            raise UnsupportedConfigurationError()
+
+        await _record(
+            "list.move_item",
+            receipt_repository,
+            principal,
+            family_id,
+            target_list_id,
+            operation_id,
+            payload_hash,
+            "pending",
+        )
+        try:
+            await self.transport.call("taskmove", fields)
+        except _UNCERTAIN_ERRORS:
+            await _record(
+                "list.move_item",
+                receipt_repository,
+                principal,
+                family_id,
+                target_list_id,
+                operation_id,
+                payload_hash,
+                "unknown",
+            )
+            return ListWriteResult(outcome=WriteOutcome.UNKNOWN)
+
+        try:
+            items = await self._lists.get_list_items(principal, target_list_id)
+        except FamilyWallError:
+            outcome = WriteOutcome.ACKNOWLEDGED
+        else:
+            moved = any(item.item_id == item_id for item in items)
+            outcome = WriteOutcome.CONFIRMED if moved else WriteOutcome.UNKNOWN
+        return await _finish(
+            "list.move_item",
+            receipt_repository,
+            principal,
+            family_id,
+            target_list_id,
             operation_id,
             payload_hash,
             outcome,

@@ -168,6 +168,8 @@ class TestUpdateEvent:
         sent = sent_update(transport)
         assert sent["startDate"] == "2026-10-10T00:00:00"
         assert sent["endDate"] == "2026-10-12T23:59:59"
+        # Without allDay the server turns the event into a timed one (live, 2026-10-10).
+        assert sent["allDay"] == "true"
 
     async def test_location_can_be_cleared(
         self,

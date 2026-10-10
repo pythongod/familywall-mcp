@@ -77,6 +77,8 @@ ReceiptAction = Literal[
     "list.update_item",
     "list.delete_item",
     "list.delete_list",
+    "list.create_list",
+    "list.move_item",
     "calendar.create_event",
     "calendar.set_attendees",
     "calendar.update_event",

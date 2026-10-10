@@ -49,7 +49,7 @@ a migrated database.
 
 ## What it does
 
-Sixteen MCP tools are exposed today:
+Eighteen MCP tools are exposed today:
 
 | Tool | Type | Description |
 | --- | --- | --- |
@@ -65,10 +65,12 @@ Sixteen MCP tools are exposed today:
 | `update_list_item` | write | Change a list item's text; its checked state, list, category and due date are kept |
 | `delete_list_item` | write | Delete one list item; requires its current text as confirmation, because there is no undo |
 | `delete_list` | write | Delete a whole list and its items; requires its current name as confirmation; built-in lists are refused |
+| `create_list` | write | Create a new, empty to-do or shopping list |
+| `move_list_item` | write | Move a list item to another list; everything else about it is kept |
 | `create_calendar_event` | write | Add a timed or all-day, one-off event to the family calendar, assigned to everyone or to named members, with the member's own default reminder unless reminders are given, and confirm it by reading it back |
 | `set_calendar_event_attendees` | write | Change only who an existing, ordinary, one-off, timed family-calendar event is assigned to, and confirm nothing else about it changed |
-| `update_calendar_event` | write | Change the title, time, location, description or reminders of a single, non-recurring event; only the given fields change |
-| `delete_calendar_event` | write | Delete a single, non-recurring event; refuses anything in a recurring series |
+| `update_calendar_event` | write | Change the title, time, location, description or reminders of an event, or of just one occurrence of a series; only the given fields change |
+| `delete_calendar_event` | write | Delete an event, or just one occurrence of a series; a whole series is never deleted |
 
 A few things worth knowing about how these behave:
 
@@ -125,16 +127,19 @@ A few things worth knowing about how these behave:
   and is `confirmed` only when a readback shows the new attendees and every
   other field (title, time, zone, location, description, recurrence, calendar,
   reminder) unchanged; `mismatched` means something else also changed.
-- **`update_calendar_event` and `delete_calendar_event` touch single events
-  only.** Before writing, both ask FamilyWall which options it offers for the
-  event and refuse anything but a plain single event, so a series is never
-  changed or removed by accident. `update_calendar_event` is partial: fields
+- **`update_calendar_event` and `delete_calendar_event` never touch a whole
+  series.** Before writing, both ask FamilyWall which options it offers for the
+  event. An occurrence of a recurring series is refused unless you pass
+  `only_this_occurrence=true`; then exactly that occurrence is deleted, or
+  changed (it becomes its own event with a new `event_id`, which the tool
+  returns), and the rest of the series stays as it is. Series exceptions are
+  always refused. `update_calendar_event` is partial: fields
   you leave out (including attendees and, unless given, reminders) are kept;
   `reminders` replaces the whole list. Deleting needs the event's local day.
 - **List deletes need confirmation.** `delete_list_item` and `delete_list`
   require the item's current text or the list's current name; a mismatch
   deletes nothing. FamilyWall has no undo.
-- There is no move tool for list items yet, and item `quantity` cannot be read back
+- Item `quantity` cannot be read back
   (FamilyWall's API doesn't return it).
 - **Assignment is shown by name, never by account ID.** `get_week_overview` and
   `get_list_items` report `assigned_to` (names), `assigned_to_everyone`, and an

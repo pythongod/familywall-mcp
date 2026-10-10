@@ -678,11 +678,17 @@ def all_day_wire_bounds(start_date: date, end_date: date) -> tuple[str, str]:
     return f"{start_date.isoformat()}T00:00:00", f"{end_date.isoformat()}T23:59:59"
 
 
-def build_delete_event_fields(event_id: str) -> dict[str, str]:
+EventOption = Literal["All", "OnlyOne"]
+"""The evtupdate/evtdelete scopes this client sends. `OnlyAfter` is never sent."""
+
+
+def build_delete_event_fields(event_id: str, option: EventOption = "All") -> dict[str, str]:
     """Build evtdelete fields.
 
-    `option=All` on a series occurrence removes the whole series. Callers must
-    establish that the target is a single, non-recurring event before sending this.
+    `option=All` on a series occurrence removes the whole series, so callers must
+    establish that the target is a single event before sending it. `OnlyOne` on
+    a series occurrence removes just that occurrence; its siblings then list its
+    index in `recurrencyDeletedOccurence` (live evidence, 2026-10-10).
 
     Raises:
         ValueError: If `event_id` is not an event identifier.
@@ -691,7 +697,7 @@ def build_delete_event_fields(event_id: str) -> dict[str, str]:
         raise ValueError("event_id must start with 'event/'")
     return {
         "partnerScope": "Family",
-        "option": "All",
+        "option": option,
         "eventId.0": event_id,
     }
 
@@ -700,14 +706,18 @@ def build_delete_event_fields(event_id: str) -> dict[str, str]:
 _UPDATE_ENVELOPE = frozenset({"partnerScope", "option", "metaId", "eventId"})
 
 
-def build_update_event_fields(event_id: str, changes: dict[str, str]) -> dict[str, str]:
+def build_update_event_fields(
+    event_id: str, changes: dict[str, str], option: EventOption = "All"
+) -> dict[str, str]:
     """Build evtupdate fields for a partial update of one event.
 
     evtupdate only changes the fields it is sent. Live evidence (2026-09-29): a
     title-only and then a times-only update left the reminder, location,
     description, sharing and privacy of a test event untouched. `option=All` is
     the only option the server offers for a single event; callers must confirm
-    the event is single before sending this.
+    the event is single before sending it. `OnlyOne` on a series occurrence
+    turns just that occurrence into its own event (a new eventId carrying
+    `recurrencyExceptionOfId`), with the changes applied (live, 2026-10-10).
 
     Raises:
         ValueError: For a non-event id, no changes, or a change that names an
@@ -719,7 +729,7 @@ def build_update_event_fields(event_id: str, changes: dict[str, str]) -> dict[st
         raise ValueError("an update needs at least one change")
     if _UPDATE_ENVELOPE & changes.keys():
         raise ValueError("changes may not set the update envelope")
-    return {"partnerScope": "Family", "option": "All", "metaId": event_id, **changes}
+    return {"partnerScope": "Family", "option": option, "metaId": event_id, **changes}
 
 
 def build_event_id_fields(event_id: str) -> dict[str, str]:

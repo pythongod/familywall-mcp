@@ -1,9 +1,10 @@
-"""Single-event calendar writes: update and delete (create lives in CalendarService).
+"""Calendar event writes: update and delete (create lives in CalendarService).
 
-Scope is deliberately narrow. Only single, non-recurring events are updated or
-deleted. The only delete the protocol is known to offer (`evtdelete` with
-`option=All`) plausibly removes a whole series, so recurring events and series
-exceptions are refused before any delete request is sent.
+Single events are updated or deleted with `option=All`. Occurrences of a
+recurring series only ever with `option=OnlyOne`, when the caller asks for just
+that occurrence; nothing here changes or deletes a whole series. `option=All`
+on an occurrence would hit the whole series, so every write first checks the
+event's recurrence fields and the options the server offers for it.
 
 Both operations follow the list mutations' receipt discipline: a receipt is
 written before the request leaves the process, an uncertain outcome is recorded
@@ -29,6 +30,7 @@ from familywall_mcp.errors import (
 from familywall_mcp.familywall.calendar import (
     AllDaySpan,
     CalendarEvent,
+    EventOption,
     Reminder,
     TimedSpan,
     all_day_wire_bounds,
@@ -114,9 +116,17 @@ def _series_error(verb: str) -> FamilyWallError:
                 f"This event belongs to a recurring series. Doing this here could "
                 f"affect the whole series, so it was not {past}."
             ),
-            recovery=f"{verb.capitalize()} this occurrence in the FamilyWall app.",
+            recovery=(
+                f"Pass only_this_occurrence=true to {verb} just this occurrence; "
+                f"the whole series can be changed in the FamilyWall app."
+            ),
         )
     )
+
+
+def _is_plain_occurrence(event: CalendarEvent) -> bool:
+    """An occurrence of a live series, as opposed to a single event or an exception."""
+    return event.is_recurring and not event.is_series_exception
 
 
 def _updated_span(
@@ -183,12 +193,16 @@ class CalendarWriteService:
         receipt_repository: ReceiptRepository,
         family_id: str,
         calendar_id: str,
+        only_this_occurrence: bool = False,
     ) -> EventWriteResult:
-        """Delete one single, non-recurring event found on `on_date`.
+        """Delete one event found on `on_date`.
 
-        The event is looked up on that local day first. It must exist there and
-        must be neither part of a series nor a series exception, or nothing is
-        sent. The day is re-read afterwards to confirm the event is gone.
+        The event is looked up on that local day first and must exist there. A
+        single event is deleted with `option=All`. An occurrence of a recurring
+        series is refused unless `only_this_occurrence` is set; then exactly that
+        occurrence is deleted with `option=OnlyOne`, and only if the server offers
+        that option for it. Series exceptions are always refused. The day is
+        re-read afterwards to confirm the event is gone.
 
         Returns:
             CONFIRMED when the readback no longer shows the event, ACKNOWLEDGED
@@ -210,7 +224,7 @@ class CalendarWriteService:
         zone = _zone(timezone)
         window = _local_day(on_date, zone)
 
-        payload_hash = _payload_hash(fields)
+        payload_hash = _payload_hash({**fields, "only_this_occurrence": repr(only_this_occurrence)})
         replayed = await self._replay(
             "calendar.delete_event", principal, operation_id, payload_hash, receipt_repository
         )
@@ -226,9 +240,10 @@ class CalendarWriteService:
                     recovery="Check the event and its date with get_week_overview.",
                 )
             )
-        if _looks_like_series(target):
-            raise _series_error("delete")
-        await self._require_single(event_id, "evtdeleteoption", "delete")
+        option = await self._scope(
+            target, event_id, "evtdeleteoption", "delete", only_this_occurrence
+        )
+        fields = build_delete_event_fields(event_id, option)
 
         await self._record(
             "calendar.delete_event",
@@ -297,8 +312,15 @@ class CalendarWriteService:
         receipt_repository: ReceiptRepository,
         family_id: str,
         calendar_id: str,
+        only_this_occurrence: bool = False,
     ) -> EventWriteResult:
-        """Change some fields of one single, non-recurring event.
+        """Change some fields of one event.
+
+        A single event is updated with `option=All`. An occurrence of a recurring
+        series is refused unless `only_this_occurrence` is set; then it is updated
+        with `option=OnlyOne`, which turns that occurrence into its own event with
+        a new eventId (returned as `event_id`), leaving the rest of the series
+        unchanged. Series exceptions are always refused.
 
         Only the given fields are sent; evtupdate leaves every other field,
         including reminders and attendees, as it was. Moving only the start keeps
@@ -339,6 +361,7 @@ class CalendarWriteService:
                 "location": repr(location),
                 "description": repr(description),
                 "reminders": repr(None if reminders is None else [r.label() for r in reminders]),
+                "only_this_occurrence": repr(only_this_occurrence),
             }
         )
         replayed = await self._replay(
@@ -350,9 +373,6 @@ class CalendarWriteService:
         current = parse_single_event(
             await self.transport.call("evtget", build_event_id_fields(event_id))
         )
-        if _looks_like_series(current):
-            raise _series_error("update")
-
         changes: dict[str, str] = {}
         if title is not None:
             changes["text"] = title
@@ -368,12 +388,16 @@ class CalendarWriteService:
                 changes["startDate"] = utc_wall_clock(new_span.start)
                 changes["endDate"] = utc_wall_clock(new_span.end)
             else:
+                # Without allDay the server stores the new bounds as a timed event
+                # (live evidence, 2026-10-10).
+                changes["allDay"] = "true"
                 changes["startDate"], changes["endDate"] = all_day_wire_bounds(
                     new_span.start_date, new_span.end_date
                 )
-        fields = build_update_event_fields(event_id, changes)
-
-        await self._require_single(event_id, "evtupdateoption", "update")
+        option = await self._scope(
+            current, event_id, "evtupdateoption", "update", only_this_occurrence
+        )
+        fields = build_update_event_fields(event_id, changes, option)
 
         await self._record(
             "calendar.update_event",
@@ -386,7 +410,7 @@ class CalendarWriteService:
             "pending",
         )
         try:
-            await self.transport.call("evtupdate", fields)
+            response = await self.transport.call("evtupdate", fields)
         except _UNCERTAIN_ERRORS:
             await self._record(
                 "calendar.update_event",
@@ -400,6 +424,24 @@ class CalendarWriteService:
             )
             return EventWriteResult(outcome=WriteOutcome.UNKNOWN, event_id=event_id)
 
+        if option == "OnlyOne":
+            # The occurrence became its own event; follow it to its new id.
+            try:
+                event_id = parse_single_event(response).occurrence_id
+            except FamilyWallError:
+                result = EventWriteResult(outcome=WriteOutcome.ACKNOWLEDGED)
+                await self._record(
+                    "calendar.update_event",
+                    receipt_repository,
+                    principal,
+                    family_id,
+                    calendar_id,
+                    operation_id,
+                    request_hash,
+                    "succeeded",
+                    result,
+                )
+                return result
         try:
             after = parse_single_event(
                 await self.transport.call("evtget", build_event_id_fields(event_id))
@@ -433,6 +475,32 @@ class CalendarWriteService:
             result,
         )
         return result
+
+    async def _scope(
+        self,
+        event: CalendarEvent,
+        event_id: str,
+        endpoint: str,
+        verb: str,
+        only_this_occurrence: bool,
+    ) -> EventOption:
+        """The option to send, after the client-side and the server-side series checks.
+
+        A single event gets "All", and only if the server offers nothing else. A
+        plain series occurrence gets "OnlyOne" when the caller asked for just this
+        occurrence and the server offers it. Everything else is refused before
+        any write.
+        """
+        if not _looks_like_series(event):
+            await self._require_single(event_id, endpoint, verb)
+            return "All"
+        if only_this_occurrence and _is_plain_occurrence(event):
+            options = parse_event_options(
+                await self.transport.call(endpoint, build_event_id_fields(event_id))
+            )
+            if "OnlyOne" in options:
+                return "OnlyOne"
+        raise _series_error(verb)
 
     async def _require_single(self, event_id: str, endpoint: str, verb: str) -> None:
         """Ask the server which options it offers; a single event offers only "All".

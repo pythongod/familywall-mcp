@@ -857,12 +857,12 @@ class TestSystemListDisplayNames:
         payload = [
             {
                 "metaId": "taskList/1",
-                "name": "Urlaub Südtirol",
+                "name": "Holiday packing",
                 "taskListType": "TODOS",
             }
         ]
         lists = parse_list_summaries(payload)
-        assert lists[0].name == "Urlaub Südtirol"
+        assert lists[0].name == "Holiday packing"
 
     def test_unknown_system_key_is_left_as_is(self) -> None:
         """An unmapped SYS-CAT key passes through rather than being blanked."""

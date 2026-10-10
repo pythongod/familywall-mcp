@@ -626,3 +626,28 @@ def build_delete_list_fields(list_id: str) -> dict[str, str]:
 def _require_prefix(id_str: str, prefix: str) -> None:
     if not id_str.startswith(prefix):
         raise ValueError(f"expected an identifier starting with {prefix!r}")
+
+
+def build_create_list_fields(name: str, list_type: ListType) -> dict[str, str]:
+    """Build taskcreatelist fields for a new list of `list_type`.
+
+    Live evidence (2026-09-29): `a00name` and `a00taskListType=TODOS` return the
+    new list object with its `metaId`.
+
+    Raises:
+        ValueError: For a blank name or the OTHER type.
+    """
+    if not name.strip():
+        raise ValueError("a list needs a name")
+    if list_type is ListType.OTHER:
+        raise ValueError("only shopping and to-do lists can be created")
+    return {"partnerScope": "Family", "a00name": name, "a00taskListType": list_type.value}
+
+
+def parse_created_list_id(payload: object) -> str | None:
+    """The new list's metaId from a taskcreatelist response, or None if absent."""
+    if isinstance(payload, dict):
+        value = payload.get("metaId")
+        if isinstance(value, str) and value.startswith("taskList/"):
+            return value
+    return None

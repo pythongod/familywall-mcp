@@ -367,7 +367,8 @@ created, filled and then deleted by the test itself; no real list was touched.
 | Edit item text | `taskupdate2`: `taskId`, `text` | **Partial.** A text-only update of a checked item with a description and due date left completion, description, due date and list untouched. The web app edits through `taskupdate2`; `taskupdate` stays unexercised |
 | Delete item | `taskdelete`: `a00taskId` | Returns `"true"`; the item is absent from a re-read. The web app itself deletes items through the generic `metadelete`, which deletes any object by id; `taskdelete` is used here because it can only delete list items |
 | Delete list | `taskdeletelist`: `a00id` | Returns `"true"`; the list and its items are absent from a re-read |
-| Create list | `taskcreatelist`: `a00name`, `a00taskListType=TODOS` | Returns the new list object with its `metaId` (used by the tests only; no tool) |
+| Create list | `taskcreatelist`: `a00name`, `a00taskListType` (`TODOS` or `SHOPPING_LIST`) | Returns the new list object with its `metaId`; exposed as `create_list`, both types live-verified 2026-10-10 |
+| Move item | `taskmove`: `a00taskId`, `a00taskListId` | The item appears in the target list on re-read; exposed as `move_list_item`, live-verified 2026-10-10 |
 | Create item in a list | `taskcreate2`: `text`, `taskListId`, optional `description`, `dueDate` | Creates directly in the given list (used by the tests only) |
 
 **Confirmation design.** Because deletion has no undo, `delete_list_item` and

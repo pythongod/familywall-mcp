@@ -304,7 +304,7 @@ async def remove_list(
     principal: Principal,
     receipts: Any,
     list_id: str = "taskList/9",
-    expected: str = "Bulli Tour 2025 (1)",
+    expected: str = "Camping trip (1)",
 ) -> Any:
     return await service.delete_list(principal, list_id, expected, "dl-1", receipts, "family/1")
 
@@ -317,7 +317,7 @@ class TestDeleteList:
         principal: Principal,
         receipts: Any,
     ) -> None:
-        target = a_list("taskList/9", "Bulli Tour 2025 (1)")
+        target = a_list("taskList/9", "Camping trip (1)")
         transport.reply("taskgettasklists", lists_reply(a_list(), target), lists_reply(a_list()))
         transport.reply("taskdeletelist", "true")
 
@@ -370,9 +370,7 @@ class TestDeleteList:
         principal: Principal,
         receipts: Any,
     ) -> None:
-        transport.reply(
-            "taskgettasklists", lists_reply(a_list("taskList/9", "Bulli Tour 2025 (1)"))
-        )
+        transport.reply("taskgettasklists", lists_reply(a_list("taskList/9", "Camping trip (1)")))
         transport.reply("taskdeletelist", "true")
 
         result = await remove_list(service, principal, receipts)
@@ -435,10 +433,10 @@ class TestDeleteConfirmation:
         principal: Principal,
         receipts: Any,
     ) -> None:
-        transport.reply("taskgettasklists", lists_reply(a_list("taskList/9", "Bulli Tour 2025")))
+        transport.reply("taskgettasklists", lists_reply(a_list("taskList/9", "Camping trip")))
 
         with pytest.raises(FamilyWallError) as exc:
-            await remove_list(service, principal, receipts, expected="Bulli Tour 2025 (1)")
+            await remove_list(service, principal, receipts, expected="Camping trip (1)")
 
         assert exc.value.info.code == "confirmation_mismatch"
         assert "taskdeletelist" not in transport.endpoints()

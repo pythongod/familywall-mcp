@@ -1772,7 +1772,9 @@ def test_update_time_argument_accepts_dates_and_local_times() -> None:
     [
         ("_update_list_item", ("task/1", "Neu")),
         ("_delete_list_item", ("task/1", "Milch")),
-        ("_delete_list", ("taskList/9", "Bulli Tour 2025 (1)")),
+        ("_delete_list", ("taskList/9", "Camping trip (1)")),
+        ("_create_list", ("Holiday packing",)),
+        ("_move_list_item", ("task/1", "taskList/2")),
     ],
 )
 async def test_list_edit_tools_refused_when_writes_disabled(method: str, args: tuple) -> None:

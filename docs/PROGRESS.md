@@ -155,27 +155,22 @@ Recorded so they are not quietly dropped:
   check and uncheck both took effect, confirmed by readback, with an explicit
   `false` honoured), but its returned payload was never inspected. Low value to
   close: the service re-reads the list to confirm state either way.
-- Calendar writes: `evtupdate` on an all-day event, and anything recurring
-  (both refused or untested; a kept `where`/`description` is verified).
+- Calendar writes: `OnlyAfter` ("this and all following") and creating series
+  are not used; everything the tools send is live-verified.
 - Multi-family discovery shape — the probe account has one family, so the
   single-family refusal must fail closed on anything unexpected.
 
 ## Backlog
 
-- **Recurring events (investigated 2026-10-10, not built).** The public web
-  bundle registers `evtdelete(option, eventId)` and `evtupdate(option, …)`, and
-  the web app's dialogs offer "only this event" (`OnlyOne`), "this and all
-  following" (`OnlyAfter`) and "all" (`All`); `evtupdateoption` and
-  `evtdeleteoption` already return those options per occurrence (live-verified
-  2026-09-29). Next step would be a live spike on a disposable weekly test
-  series: `evtdelete option=OnlyOne` on one occurrence, confirm the siblings
-  remain and the index shows up in `recurrencyDeletedOccurence`, then the same
-  for `evtupdate`. Creating series (`recurrency`, `recurrencyInterval`,
-  `byDay`, `byMonthDay`, `recurrencyEndDate`) is a separate, later step.
-- **Low priority:** a create-list tool (`taskcreatelist` is live-verified, used
-  only by tests so far) and a move-item tool (`taskmove` is live-verified).
-- **Upstream:** whether to propose these extensions to `ryanhunt/familywall-mcp`
-  as a PR is open.
+- **Done 2026-10-10:** single occurrences of a series (`only_this_occurrence`
+  on update/delete), `create_list`, `move_list_item`, and a fix for moving
+  all-day events (`allDay=true` must be sent). All live-verified on disposable
+  data; see the calendar and FamilyWall contracts.
+- **Possible next:** creating recurring events, and "this and all following"
+  (`OnlyAfter`); both would need their own live spike first.
+- **Upstream:** PRs ryanhunt/familywall-mcp#20 to #25 are open (the all-day fix
+  is included in #24). Occurrence writes, `create_list` and `move_list_item`
+  can follow as PRs once those land.
 
 ## Resume instructions
 
