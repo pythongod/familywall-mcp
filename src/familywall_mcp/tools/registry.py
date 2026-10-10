@@ -275,7 +275,11 @@ class ToolRegistry:
         # Read tools
         server.tool(
             name="get_connection_status",
-            description="Get the connection status and authenticated member's timezone.",
+            description=(
+                "Get the connection status and authenticated member's timezone. "
+                "writes_enabled says whether this client may change anything; it is "
+                "false for read-only access."
+            ),
             annotations=ToolAnnotations(read_only_hint=True),
         )(self._get_connection_status)
 
@@ -501,7 +505,9 @@ class ToolRegistry:
                 family_name=ctx.discovered_family.name,
                 member_count=len(ctx.discovered_family.members),
                 authenticated_member_timezone=ctx.authenticated_member_timezone,
-                writes_enabled=self._config.enable_writes,
+                # Per caller: a read-only agent token cannot write even when the
+                # server-wide gate is open.
+                writes_enabled=self._write_refusal() is None,
             )
         except FamilyWallError as exc:
             return ErrorResponse(

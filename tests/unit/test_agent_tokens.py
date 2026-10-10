@@ -158,6 +158,28 @@ class TestReadOnlyEnforcement:
 
         assert not isinstance(result, ErrorResponse)
 
+    async def test_status_reports_writes_disabled_for_a_read_only_token(self) -> None:
+        registry, _ = create_registry(_writes_on(), create_discovered_family())
+        reset = _as([DEFAULT_SCOPE, READ_ONLY_SCOPE])
+        try:
+            status = await registry._get_connection_status()
+        finally:
+            auth_context_var.reset(reset)  # type: ignore[arg-type]
+
+        assert not isinstance(status, ErrorResponse)
+        assert status.writes_enabled is False
+
+    async def test_status_reports_writes_enabled_for_a_full_token(self) -> None:
+        registry, _ = create_registry(_writes_on(), create_discovered_family())
+        reset = _as([DEFAULT_SCOPE])
+        try:
+            status = await registry._get_connection_status()
+        finally:
+            auth_context_var.reset(reset)  # type: ignore[arg-type]
+
+        assert not isinstance(status, ErrorResponse)
+        assert status.writes_enabled is True
+
     async def test_full_token_can_write(self) -> None:
         registry, pool = create_registry(_writes_on(), create_discovered_family())
         reset = _as([DEFAULT_SCOPE])
