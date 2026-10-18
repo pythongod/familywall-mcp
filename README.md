@@ -62,7 +62,7 @@ Eighteen MCP tools are exposed today:
 | `add_list_item` | write | Add an item to a list, assigned to everyone or to named members in the same call, with an idempotency key so retries don't create duplicates |
 | `set_list_item_checked` | write | Mark a list item checked or unchecked (explicit target state, not a toggle) |
 | `set_list_item_assignees` | write | Change only who an existing list item is assigned to; nothing else about the item changes |
-| `update_list_item` | write | Change a list item's text; its checked state, list, category and due date are kept |
+| `update_list_item` | write | Change a list item's text and/or description; its checked state, list, category and due date are kept |
 | `delete_list_item` | write | Delete one list item; requires its current text as confirmation, because there is no undo |
 | `delete_list` | write | Delete a whole list and its items; requires its current name as confirmation; built-in lists are refused |
 | `create_list` | write | Create a new, empty to-do or shopping list |

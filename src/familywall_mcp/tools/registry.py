@@ -360,8 +360,9 @@ class ToolRegistry:
         server.tool(
             name="update_list_item",
             description=(
-                "Change the text of a list item by its item_id. Its checked state, "
-                "list, category, due date and everything else stay as they are."
+                "Change the text and/or description of a list item by its item_id; "
+                "give at least one. An empty description clears it. Its checked "
+                "state, list, category, due date and everything else stay as they are."
             ),
             annotations=ToolAnnotations(read_only_hint=False, destructive_hint=False),
         )(self._update_list_item)
@@ -872,15 +873,25 @@ class ToolRegistry:
     async def _update_list_item(
         self,
         item_id: str,
-        text: str,
+        text: str | None = None,
+        description: str | None = None,
         idempotency_key: str | None = None,
     ) -> ListWriteResponse | ErrorResponse:
-        """Change a list item's text. Zero upstream calls when writes are disabled."""
+        """Change a list item's text and/or description.
+
+        Zero upstream calls when writes are disabled.
+        """
         if (refusal := self._write_refusal()) is not None:
             return refusal
         return await self._list_edit(
-            lambda service, principal, op_id, family_id: service.update_item_text(
-                principal, item_id, text, op_id, self._receipt_repository, family_id
+            lambda service, principal, op_id, family_id: service.update_item(
+                principal,
+                item_id,
+                text,
+                description,
+                op_id,
+                self._receipt_repository,
+                family_id,
             ),
             idempotency_key,
         )

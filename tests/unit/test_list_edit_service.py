@@ -29,8 +29,13 @@ def a_list(list_id: str = LIST, name: str = "Urlaub", system_id: str | None = No
     return raw
 
 
-def an_item(item_id: str = ITEM, text: str = "Milch", list_id: str = LIST) -> dict:
-    return {"metaId": item_id, "text": text, "complete": "false", "taskListId": list_id}
+def an_item(
+    item_id: str = ITEM, text: str = "Milch", list_id: str = LIST, description: str | None = None
+) -> dict:
+    item = {"metaId": item_id, "text": text, "complete": "false", "taskListId": list_id}
+    if description is not None:
+        item["description"] = description
+    return item
 
 
 def lists_reply(*lists: dict) -> dict:
@@ -73,6 +78,25 @@ class TestWire:
             "text": "Neu",
         }
 
+    def test_update_description_only_fields(self) -> None:
+        assert build_update_item_fields("task/1", description="Adresse: X") == {
+            "partnerScope": "Family",
+            "taskId": "task/1",
+            "description": "Adresse: X",
+        }
+
+    def test_update_text_and_description_fields(self) -> None:
+        assert build_update_item_fields("task/1", "Neu", "") == {
+            "partnerScope": "Family",
+            "taskId": "task/1",
+            "text": "Neu",
+            "description": "",
+        }
+
+    def test_update_with_nothing_to_change_is_rejected(self) -> None:
+        with pytest.raises(ValueError):
+            build_update_item_fields("task/1")
+
     def test_delete_item_fields(self) -> None:
         assert build_delete_item_fields("task/1") == {
             "partnerScope": "Family",
@@ -99,10 +123,11 @@ class TestWire:
 
 
 async def edit(service: ListEditService, principal: Principal, receipts: Any, **kw: Any) -> Any:
-    return await service.update_item_text(
+    return await service.update_item(
         principal,
         kw.pop("item_id", ITEM),
         kw.pop("text", "Hafermilch"),
+        kw.pop("description", None),
         kw.pop("operation_id", "op-1"),
         receipts,
         "family/1",
@@ -130,6 +155,85 @@ class TestUpdateItemText:
             "taskId": ITEM,
             "text": "Hafermilch",
         }
+
+    async def test_description_only_keeps_text_and_is_confirmed(
+        self,
+        service: ListEditService,
+        transport: ScriptedTransport,
+        principal: Principal,
+        receipts: Any,
+    ) -> None:
+        details = "Telefon: 0221 000000\nTo-do: anrufen"
+        transport.reply("taskgettasklists", lists_reply(a_list()))
+        transport.reply(
+            "tasklist", items_reply(an_item()), items_reply(an_item(description=details))
+        )
+        transport.reply("taskupdate2", an_item(description=details))
+
+        result = await edit(service, principal, receipts, text=None, description=details)
+
+        assert result.outcome is WriteOutcome.CONFIRMED
+        assert sent(transport, "taskupdate2") == {
+            "partnerScope": "Family",
+            "taskId": ITEM,
+            "description": details,
+        }
+
+    async def test_unknown_when_readback_lacks_description(
+        self,
+        service: ListEditService,
+        transport: ScriptedTransport,
+        principal: Principal,
+        receipts: Any,
+    ) -> None:
+        transport.reply("taskgettasklists", lists_reply(a_list()))
+        transport.reply("tasklist", items_reply(an_item()))
+        transport.reply("taskupdate2", an_item())
+
+        result = await edit(service, principal, receipts, text=None, description="Neu")
+
+        assert result.outcome is WriteOutcome.UNKNOWN
+
+    async def test_empty_description_clears_and_matches_missing_field(
+        self,
+        service: ListEditService,
+        transport: ScriptedTransport,
+        principal: Principal,
+        receipts: Any,
+    ) -> None:
+        transport.reply("taskgettasklists", lists_reply(a_list()))
+        transport.reply("tasklist", items_reply(an_item(description="alt")), items_reply(an_item()))
+        transport.reply("taskupdate2", an_item())
+
+        result = await edit(service, principal, receipts, text=None, description="")
+
+        assert result.outcome is WriteOutcome.CONFIRMED
+        assert sent(transport, "taskupdate2")["description"] == ""
+
+    async def test_nothing_to_change_is_refused_with_zero_calls(
+        self,
+        service: ListEditService,
+        transport: ScriptedTransport,
+        principal: Principal,
+        receipts: Any,
+    ) -> None:
+        with pytest.raises(FamilyWallError) as exc:
+            await edit(service, principal, receipts, text=None)
+
+        assert exc.value.info.code == "invalid_item"
+        assert transport.calls == []
+
+    async def test_overlong_description_is_refused_with_zero_calls(
+        self,
+        service: ListEditService,
+        transport: ScriptedTransport,
+        principal: Principal,
+        receipts: Any,
+    ) -> None:
+        with pytest.raises(FamilyWallError):
+            await edit(service, principal, receipts, description="x" * 4001)
+
+        assert transport.calls == []
 
     async def test_foreign_item_is_refused_before_writing(
         self,
