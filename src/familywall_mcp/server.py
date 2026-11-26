@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import contextlib
+import logging
 import sys
 from collections.abc import Awaitable, Callable
 from datetime import UTC, datetime
@@ -28,7 +29,7 @@ from familywall_mcp.config import AppConfig, RuntimeMode
 from familywall_mcp.credentials import EnvCredentialProvider, HostedCredentialProvider
 from familywall_mcp.errors import FamilyWallError
 from familywall_mcp.familywall.client import FamilyWallSession
-from familywall_mcp.feed import CalendarFeed
+from familywall_mcp.feed import CalendarFeed, RedactQueryTokens
 from familywall_mcp.interfaces import CredentialProvider
 from familywall_mcp.models import Principal
 from familywall_mcp.services.principal_context import (
@@ -311,6 +312,9 @@ async def _run_hosted(config: AppConfig) -> int:
             port=config.port,
             log_level="info",  # noqa: S104
         )
+        # After Config(), which (re)configures uvicorn's loggers: the feed's
+        # token travels in the query string, so keep it out of the access log.
+        logging.getLogger("uvicorn.access").addFilter(RedactQueryTokens())
         server = uvicorn.Server(uvicorn_config)
         await server.serve()
         return 0

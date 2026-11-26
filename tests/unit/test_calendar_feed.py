@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import hashlib
+import logging
 from collections.abc import Mapping
 from datetime import UTC, datetime, timedelta
 
@@ -22,6 +23,7 @@ from familywall_mcp.familywall.discovery import DiscoveredFamily, FamilyMember
 from familywall_mcp.feed import (
     FEED_TOKEN_PREFIX,
     CalendarFeed,
+    RedactQueryTokens,
     find_feed,
     render_ics,
 )
@@ -319,3 +321,27 @@ class TestEndpoint:
         assert stale.status_code == 200 and stale.text == first
         fresh = client.get("/calendar.ics", params={"token": TOKEN, "member": "bob"})
         assert fresh.status_code == 503
+
+
+class TestLogRedaction:
+    def test_access_log_args_lose_the_token(self) -> None:
+        record = logging.LogRecord(
+            "uvicorn.access",
+            logging.INFO,
+            __file__,
+            1,
+            '%s - "%s %s HTTP/%s" %d',
+            ("192.168.0.123:5000", "GET", f"/calendar.ics?token={TOKEN}&member=bob", "1.1", 200),
+            None,
+        )
+        assert RedactQueryTokens().filter(record)
+        message = record.getMessage()
+        assert TOKEN not in message
+        assert "/calendar.ics?token=[redacted]&member=bob" in message
+
+    def test_plain_message_is_redacted(self) -> None:
+        record = logging.LogRecord(
+            "x", logging.INFO, __file__, 1, f"GET /calendar.ics?token={TOKEN}", None, None
+        )
+        RedactQueryTokens().filter(record)
+        assert TOKEN not in record.getMessage()

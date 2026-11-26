@@ -19,6 +19,8 @@ from __future__ import annotations
 import asyncio
 import hashlib
 import hmac
+import logging
+import re
 from collections.abc import Awaitable, Callable, Iterable
 from dataclasses import dataclass
 from datetime import UTC, date, datetime, timedelta
@@ -43,6 +45,24 @@ PRODID = "-//familywall-mcp//calendar feed//EN"
 
 ContextLoader = Callable[[Principal], Awaitable[PrincipalContext]]
 Clock = Callable[[], datetime]
+
+
+_TOKEN_IN_QUERY = re.compile(r"(?i)(\btoken=)[^&\s\"]+")
+
+
+class RedactQueryTokens(logging.Filter):
+    """Blank ``token=`` query values in log records (uvicorn's access log
+    prints the full request path, which for the feed carries its secret)."""
+
+    def filter(self, record: logging.LogRecord) -> bool:
+        if isinstance(record.msg, str):
+            record.msg = _TOKEN_IN_QUERY.sub(r"\1[redacted]", record.msg)
+        if isinstance(record.args, tuple):
+            record.args = tuple(
+                _TOKEN_IN_QUERY.sub(r"\1[redacted]", arg) if isinstance(arg, str) else arg
+                for arg in record.args
+            )
+        return True
 
 
 def _not_found() -> Response:
