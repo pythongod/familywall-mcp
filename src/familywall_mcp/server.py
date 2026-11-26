@@ -28,11 +28,13 @@ from familywall_mcp.config import AppConfig, RuntimeMode
 from familywall_mcp.credentials import EnvCredentialProvider, HostedCredentialProvider
 from familywall_mcp.errors import FamilyWallError
 from familywall_mcp.familywall.client import FamilyWallSession
+from familywall_mcp.feed import CalendarFeed
 from familywall_mcp.interfaces import CredentialProvider
 from familywall_mcp.models import Principal
 from familywall_mcp.services.principal_context import (
     FixedContextResolver,
     HostedContextResolver,
+    PrincipalContext,
     build_principal_context,
 )
 from familywall_mcp.services.session import SessionPool
@@ -248,6 +250,15 @@ def build_hosted_app(config: AppConfig) -> HostedApp:
     @mcp_server.custom_route("/health", methods=["GET"])  # type: ignore[untyped-decorator]
     async def health(_request: Request) -> Response:
         return PlainTextResponse("ok")
+
+    async def load_feed_context(principal: Principal) -> PrincipalContext:
+        return await build_principal_context(principal, session_pool)
+
+    calendar_feed = CalendarFeed(config, load_feed_context)
+
+    @mcp_server.custom_route("/calendar.ics", methods=["GET"])  # type: ignore[untyped-decorator]
+    async def calendar_ics(request: Request) -> Response:
+        return await calendar_feed.handle(request)
 
     # Without an explicit transport_security, the SDK auto-enables DNS-rebinding
     # protection scoped to localhost only (its `streamable_http_app` default

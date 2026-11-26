@@ -404,6 +404,25 @@ agent acts as the configured user `SUBJECT`, is **read-only** unless
 FamilyWall), never expires, and is revoked by removing its block and
 restarting.
 
+### 8. Optional: iCalendar feed
+
+`GET /calendar.ics?token=<feed token>` returns the family calendar, from 7
+days ago to 54 days ahead, as a read-only `text/calendar` document for
+dashboards and calendar subscriptions. Add `&member=<first name>` for one
+person's events (those they attend by name, plus events for everyone).
+
+```bash
+familywall-mcp feed-token   # prints token=… and sha256=…
+```
+
+Configure only the digest (`FAMILYWALL_FEED_<N>_NAME`, `_TOKEN_SHA256`,
+`_SUBJECT`); the feed reads that user's calendar. Feed tokens are separate
+from agent tokens: they never authenticate `/mcp`. A missing or wrong token,
+or an unknown member, answers 404. Responses are cached for five minutes; if
+FamilyWall is unreachable, the last good copy is served. The token travels in
+the URL, so keep the route off the public internet (for example, only answer
+`/calendar.ics` on a LAN-only hostname in the reverse proxy).
+
 ## Environment variables
 
 See `.env.example` for the full, commented list. In short:

@@ -19,6 +19,7 @@ from .models import Principal
 # gap-free sequence from scanning indefinitely.
 MAX_HOSTED_USERS = 20
 MAX_AGENTS = 20
+MAX_FEEDS = 20
 
 _USERNAME_RE = re.compile(r"^[A-Za-z0-9._-]{1,100}$")
 
@@ -75,6 +76,23 @@ class AgentToken(BaseModel):
     writes: bool = False
 
 
+class FeedToken(BaseModel):
+    """A static token for the read-only iCalendar feed (``/calendar.ics``).
+
+    Calendar clients can only carry a secret in the URL, so feeds get their
+    own tokens, separate from agent tokens: a feed token never authenticates
+    ``/mcp``. Only the SHA-256 digest is configured
+    (FAMILYWALL_FEED_<N>_TOKEN_SHA256). The feed reads the calendar of the
+    configured hosted user ``subject``.
+    """
+
+    model_config = ConfigDict(extra="forbid", frozen=True)
+
+    name: str = Field(min_length=1, max_length=64, pattern=r"^[A-Za-z0-9_.-]+$")
+    token_sha256: str = Field(pattern=r"^[0-9a-f]{64}$", repr=False)
+    subject: str = Field(min_length=1, max_length=100)
+
+
 class AppConfig(BaseModel):
     """Application settings. Construct with ``from_env`` to load environment safely."""
 
@@ -92,6 +110,7 @@ class AppConfig(BaseModel):
     enable_writes: bool = False
     hosted_users: tuple[HostedUser, ...] = ()
     agents: tuple[AgentToken, ...] = ()
+    feeds: tuple[FeedToken, ...] = ()
     allowed_redirect_uri_hosts: frozenset[str] = frozenset()
 
     @field_validator("public_url")
@@ -205,6 +224,27 @@ class AppConfig(BaseModel):
                     )
                 names.add(agent.name.lower())
                 digests.add(agent.token_sha256)
+            feed_names: set[str] = set()
+            for feed in self.feeds:
+                if self.find_hosted_user(feed.subject) is None:
+                    raise ConfigurationError(
+                        ErrorInfo(
+                            "feed_subject_unknown",
+                            f"Feed '{feed.name}' reads a user that is not configured.",
+                            "Set FAMILYWALL_FEED_<N>_SUBJECT to a configured MCP username.",
+                        )
+                    )
+                # An agent digest here would let one token open both /mcp and the feed.
+                if feed.name.lower() in feed_names or feed.token_sha256 in digests:
+                    raise ConfigurationError(
+                        ErrorInfo(
+                            "feed_duplicate",
+                            "Two configured feeds or agents share a name or a token.",
+                            "Give each feed its own name and its own token.",
+                        )
+                    )
+                feed_names.add(feed.name.lower())
+                digests.add(feed.token_sha256)
         elif self.local_subject is None or not self.local_subject.strip():
             raise ConfigurationError(
                 ErrorInfo(
@@ -234,6 +274,7 @@ class AppConfig(BaseModel):
             "enable_writes": values.get("FAMILYWALL_ENABLE_WRITES", "false"),
             "hosted_users": _parse_hosted_users(values),
             "agents": _parse_agents(values),
+            "feeds": _parse_feeds(values),
             "allowed_redirect_uri_hosts": _parse_allowed_redirect_uri_hosts(values),
         }
         try:
@@ -348,6 +389,38 @@ def _parse_agents(values: Mapping[str, str]) -> tuple[dict[str, object], ...]:
         fields["writes"] = values.get(f"{prefix}WRITES", "false")
         agents.append(fields)
     return tuple(agents)
+
+
+def _parse_feeds(values: Mapping[str, str]) -> tuple[dict[str, object], ...]:
+    """Parse ``FAMILYWALL_FEED_<N>_*`` variables for N = 1.. up to MAX_FEEDS.
+
+    Numbering is contiguous from 1, as for agents. NAME, TOKEN_SHA256 and
+    SUBJECT are all required; a partially configured slot raises
+    ConfigurationError.
+    """
+    feeds: list[dict[str, object]] = []
+    for index in range(1, MAX_FEEDS + 1):
+        prefix = f"FAMILYWALL_FEED_{index}_"
+        fields: dict[str, object] = {
+            "name": values.get(f"{prefix}NAME"),
+            "token_sha256": values.get(f"{prefix}TOKEN_SHA256"),
+            "subject": values.get(f"{prefix}SUBJECT"),
+        }
+        present = [name for name, value in fields.items() if value]
+        if not present:
+            break
+        if len(present) != len(fields):
+            missing = sorted(set(fields) - set(present))
+            raise ConfigurationError(
+                ErrorInfo(
+                    "feed_incomplete",
+                    f"{prefix}* is missing required fields: {', '.join(missing)}.",
+                    f"Set all of {prefix}NAME, {prefix}TOKEN_SHA256, {prefix}SUBJECT.",
+                )
+            )
+        fields["token_sha256"] = str(fields["token_sha256"]).strip().lower()
+        feeds.append(fields)
+    return tuple(feeds)
 
 
 def _parse_allowed_redirect_uri_hosts(values: Mapping[str, str]) -> frozenset[str]:

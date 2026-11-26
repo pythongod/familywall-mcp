@@ -299,6 +299,13 @@ async def test_hosted_app_health_metadata_dcr_and_unauthenticated_mcp(tmp_path: 
             health = await http.get("/health")
             assert health.status_code == 200
 
+            # The feed route is mounted, and without a valid feed token it is
+            # indistinguishable from a missing route.
+            assert any(getattr(r, "path", None) == "/calendar.ics" for r in hosted.app.routes)
+            for params in ({}, {"token": "fwf_wrong"}):
+                feed = await http.get("/calendar.ics", params=params)
+                assert feed.status_code == 404
+
             metadata = await http.get("/.well-known/oauth-authorization-server")
             assert metadata.status_code == 200
             assert metadata.json()["issuer"].rstrip("/") == config.public_url

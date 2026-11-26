@@ -22,6 +22,10 @@ def build_parser() -> argparse.ArgumentParser:
         "agent-token",
         help="generate a static agent token and the SHA-256 digest to configure",
     )
+    subparsers.add_parser(
+        "feed-token",
+        help="generate a calendar feed token and the SHA-256 digest to configure",
+    )
     return parser
 
 
@@ -33,6 +37,17 @@ def generate_agent_token() -> tuple[str, str]:
     from .auth.provider import AGENT_TOKEN_PREFIX
 
     token = f"{AGENT_TOKEN_PREFIX}{secrets.token_urlsafe(32)}"
+    return token, hashlib.sha256(token.encode()).hexdigest()
+
+
+def generate_feed_token() -> tuple[str, str]:
+    """A new feed token and its SHA-256 hex digest (for FAMILYWALL_FEED_<N>_TOKEN_SHA256)."""
+    import hashlib
+    import secrets
+
+    from .feed import FEED_TOKEN_PREFIX
+
+    token = f"{FEED_TOKEN_PREFIX}{secrets.token_urlsafe(32)}"
     return token, hashlib.sha256(token.encode()).hexdigest()
 
 
@@ -49,6 +64,12 @@ def main(argv: list[str] | None = None) -> int:
     if args.command == "agent-token":
         # The token goes only to the agent; configure only the digest.
         token, digest = generate_agent_token()
+        print(f"token={token}")
+        print(f"sha256={digest}")
+        return 0
+    if args.command == "feed-token":
+        # The token goes only into the feed URL; configure only the digest.
+        token, digest = generate_feed_token()
         print(f"token={token}")
         print(f"sha256={digest}")
         return 0
