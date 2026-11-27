@@ -1,12 +1,17 @@
 """Read-only iCalendar feed of the family calendar, for dashboards and calendar apps.
 
-``GET /calendar.ics?token=<feed token>[&member=<first name>]`` returns the
+``GET /calendar.ics?token=<feed token>[&member=<first name>][&split=1]`` returns the
 events from ``PAST_DAYS`` ago through ``FUTURE_DAYS`` ahead as one
 ``text/calendar`` document. Clients that cannot send headers (Homepage's
 calendar widget, phone calendar subscriptions) can only carry a secret in the
 URL, so feeds use their own static tokens (``FAMILYWALL_FEED_<N>_*``),
 separate from agent tokens: a feed token never authenticates ``/mcp``, and an
 agent token never opens a feed. Only SHA-256 digests are configured.
+
+With ``split=1`` every event lands in exactly one feed, so a dashboard can
+colour each person differently without duplicates: a member's feed holds only
+the events assigned to that member alone, and the feed without ``member`` holds
+the rest (everyone, several people, nobody, or someone no longer in the family).
 
 Every failure the caller could use to probe (missing or wrong token, unknown
 member) is a plain 404, so the route does not advertise itself. Recurring
@@ -95,6 +100,25 @@ def find_member(members: Iterable[FamilyMember], name: str) -> FamilyMember | No
 def events_for_member(events: Iterable[CalendarEvent], member: FamilyMember) -> list[CalendarEvent]:
     """Events the member attends by name, plus events assigned to everyone."""
     return [e for e in events if e.to_all or member.account_id in e.attendee_ids]
+
+
+def _sole_owner(event: CalendarEvent, member_ids: frozenset[str]) -> str | None:
+    """The one current member this event belongs to alone, if any."""
+    if event.to_all or len(event.attendee_ids) != 1:
+        return None
+    (owner,) = event.attendee_ids
+    return owner if owner in member_ids else None
+
+
+def split_events(
+    events: Iterable[CalendarEvent],
+    members: Iterable[FamilyMember],
+    member: FamilyMember | None,
+) -> list[CalendarEvent]:
+    """The member's sole events, or (``member`` None) every event no one member owns alone."""
+    member_ids = frozenset(m.account_id for m in members)
+    wanted = member.account_id if member is not None else None
+    return [e for e in events if _sole_owner(e, member_ids) == wanted]
 
 
 def unique_events(context_days: Iterable[Iterable[CalendarEvent]]) -> list[CalendarEvent]:
@@ -205,7 +229,7 @@ class CalendarFeed:
         self._clock = clock
         self._ttl = timedelta(seconds=cache_seconds)
         self._contexts: dict[str, PrincipalContext] = {}
-        self._cache: dict[tuple[str, str], _CachedFeed] = {}
+        self._cache: dict[tuple[str, str, bool], _CachedFeed] = {}
         self._lock = asyncio.Lock()
 
     async def handle(self, request: Request) -> Response:
@@ -213,7 +237,8 @@ class CalendarFeed:
         if feed is None:
             return _not_found()
         member_name = request.query_params.get("member", "").strip()
-        key = (feed.name, member_name.casefold())
+        split = request.query_params.get("split") == "1"
+        key = (feed.name, member_name.casefold(), split)
         now = self._clock()
 
         async with self._lock:
@@ -221,7 +246,7 @@ class CalendarFeed:
             if cached is not None and cached.expires > now:
                 return self._ics(cached.body)
             try:
-                body = await self._build(feed, member_name, now)
+                body = await self._build(feed, member_name, split, now)
             except FamilyWallError:
                 if cached is not None:
                     # FamilyWall is unreachable: an old feed beats an empty calendar.
@@ -239,7 +264,9 @@ class CalendarFeed:
             self._contexts[subject] = context
         return context
 
-    async def _build(self, feed: FeedToken, member_name: str, now: datetime) -> str | None:
+    async def _build(
+        self, feed: FeedToken, member_name: str, split: bool, now: datetime
+    ) -> str | None:
         ctx = await self._context(feed.subject)
         family = ctx.discovered_family
         member: FamilyMember | None = None
@@ -263,8 +290,11 @@ class CalendarFeed:
         )
         events = unique_events(day.events for day in overview.days)
         name = family.name
-        if member is not None:
+        if split:
+            events = split_events(events, family.members, member)
+        elif member is not None:
             events = events_for_member(events, member)
+        if member is not None:
             name = f"{family.name} – {member.first_name or member.display_name}"
         return render_ics(events, name, now)
 

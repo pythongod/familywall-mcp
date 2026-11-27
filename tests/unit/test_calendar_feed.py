@@ -274,6 +274,46 @@ class TestEndpoint:
         assert "UID:e-allday@familywall-mcp" not in body
         assert "X-WR-CALNAME:Test Family – Bob" in body
 
+    def test_split_feeds_partition_the_calendar(self, config: AppConfig) -> None:
+        shared = event(
+            "e-both",
+            "Both of us",
+            "2026-09-18T10:00:00.000Z",
+            "2026-09-18T11:00:00.000Z",
+            attendees=["acct/1", "acct/2"],
+        )
+        nobody = event(
+            "e-nobody", "Unassigned", "2026-09-19T10:00:00.000Z", "2026-09-19T11:00:00.000Z"
+        )
+        former = event(
+            "e-former",
+            "Left the family",
+            "2026-09-20T10:00:00.000Z",
+            "2026-09-20T11:00:00.000Z",
+            attendees=["acct/9"],
+        )
+        client, _ = make_feed(config, FakeTransport([*EVENTS, shared, nobody, former]), [NOW])
+
+        def uids(**params: str) -> set[str]:
+            body = client.get("/calendar.ics", params={"token": TOKEN, "split": "1", **params}).text
+            return {
+                line.removeprefix("UID:").removesuffix("@familywall-mcp")
+                for line in body.split("\r\n")
+                if line.startswith("UID:")
+            }
+
+        bob, alice, rest = uids(member="bob"), uids(member="Alice"), uids()
+        assert bob == {"e-timed"}
+        assert alice == {"e-allday"}
+        assert rest == {"e-everyone", "e-both", "e-nobody", "e-former"}
+
+    def test_split_member_feed_is_named_after_the_member(self, config: AppConfig) -> None:
+        client, _ = make_feed(config, FakeTransport(EVENTS), [NOW])
+        body = client.get(
+            "/calendar.ics", params={"token": TOKEN, "member": "bob", "split": "1"}
+        ).text
+        assert "X-WR-CALNAME:Test Family – Bob" in body
+
     def test_unknown_member_is_404_after_one_rediscovery(self, config: AppConfig) -> None:
         client, loaded = make_feed(config, FakeTransport(EVENTS), [NOW])
         response = client.get("/calendar.ics", params={"token": TOKEN, "member": "carol"})

@@ -411,6 +411,11 @@ days ago to 54 days ahead, as a read-only `text/calendar` document for
 dashboards and calendar subscriptions. Add `&member=<first name>` for one
 person's events (those they attend by name, plus events for everyone).
 
+Add `&split=1` to give each event exactly one home, for showing each person
+in their own colour: `&member=<name>&split=1` holds only the events assigned
+to that person alone, and `&split=1` without a member holds everything else
+(events for everyone, for several people, or for nobody).
+
 ```bash
 familywall-mcp feed-token   # prints token=… and sha256=…
 ```
