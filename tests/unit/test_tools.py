@@ -2,7 +2,7 @@
 
 from __future__ import annotations
 
-from datetime import UTC, date, datetime
+from datetime import UTC, date, datetime, timedelta
 
 import pytest
 
@@ -163,8 +163,24 @@ def _stored_event(event_id: str, form: dict[str, str]) -> dict[str, object]:
     """How an evtcreate form reads back: instants re-stamped in UTC, and the
     attendee/reminder fields mirrored back exactly as sent."""
 
+    all_day = form.get("allDay", "false") == "true"
+
     def utc(value: str) -> str:
+        if all_day:  # all-day bounds are offset-less and read back verbatim
+            return f"{value}.000Z"
         return datetime.fromisoformat(value).astimezone(UTC).strftime("%Y-%m-%dT%H:%M:%S.000Z")
+
+    reminders = []
+    while f"reminderList.{len(reminders)}.reminderType" in form:
+        prefix = f"reminderList.{len(reminders)}."
+        reminders.append(
+            {
+                "localId": f"reminder-{len(reminders) + 1}",
+                "reminderType": form[prefix + "reminderType"],
+                "reminderUnit": form[prefix + "reminderUnit"],
+                "reminderValue": form[prefix + "reminderValue"],
+            }
+        )
 
     attendee_ids = []
     index = 0
@@ -179,7 +195,7 @@ def _stored_event(event_id: str, form: dict[str, str]) -> dict[str, object]:
         "text": form["text"],
         "startDate": utc(form["startDate"]),
         "endDate": utc(form["endDate"]),
-        "allDay": "false",
+        "allDay": "true" if all_day else "false",
         "timeZone": form["timeZone"],
         "recurrency": form["recurrency"],
         "eventType": "UNKNOWN",
@@ -189,14 +205,7 @@ def _stored_event(event_id: str, form: dict[str, str]) -> dict[str, object]:
         "attendeeIds": [] if form["isToAll"] == "true" else attendee_ids,
         "toAll": form["isToAll"],
         "editable": "true",
-        "reminderList": [
-            {
-                "localId": "reminder-1",
-                "reminderType": form["reminderList.0.reminderType"],
-                "reminderUnit": form["reminderList.0.reminderUnit"],
-                "reminderValue": form["reminderList.0.reminderValue"],
-            }
-        ],
+        "reminderList": reminders,
     }
 
 
@@ -240,6 +249,31 @@ class FakeCalendarService:
             range_end=datetime.now(tz=UTC),
             timezone=timezone,
             days=tuple(DayAgenda(day=today, events=()) for _ in range(7)),
+            total_events=0,
+            complete=True,
+            notes=(),
+        )
+
+    async def get_range_overview(
+        self,
+        start_date: date,
+        end_date: date,
+        timezone: str,
+        calendar_id: str,
+    ) -> object:
+        """Return a fake range overview with one empty agenda per day."""
+        from familywall_mcp.services.calendar import DayAgenda, WeekOverview
+
+        if end_date < start_date:
+            raise ValueError("end before start")
+        days = (end_date - start_date).days + 1
+        return WeekOverview(
+            range_start=datetime.now(tz=UTC),
+            range_end=datetime.now(tz=UTC),
+            timezone=timezone,
+            days=tuple(
+                DayAgenda(day=start_date + timedelta(days=i), events=()) for i in range(days)
+            ),
             total_events=0,
             complete=True,
             notes=(),
@@ -669,6 +703,15 @@ def _writes_config(enabled: bool) -> AppConfig:
     )
 
 
+def _config(enable_writes: bool) -> AppConfig:
+    return _writes_config(enable_writes)
+
+
+def _sent(pool: FakeSessionPool, endpoint: str) -> dict[str, str]:
+    """The fields of the first call to ``endpoint``."""
+    return next(call[2] for call in pool.calls if call[1] == endpoint)
+
+
 @pytest.mark.asyncio
 @pytest.mark.parametrize(
     ("discovered", "assigned_to", "expected_code"),
@@ -814,6 +857,16 @@ async def test_set_list_item_assignees_refused_when_writes_disabled() -> None:
     assert pool.calls == []
 
 
+async def test_create_calendar_event_refused_when_writes_disabled() -> None:
+    registry, pool = create_registry(_config(False), create_discovered_family())
+
+    result = await registry._create_calendar_event("Zahnarzt", "2026-09-25T14:00")
+
+    assert isinstance(result, ErrorResponse)
+    assert result.error_code == "writes_disabled"
+    assert pool.calls == []
+
+
 @pytest.mark.asyncio
 async def test_set_list_item_assignees_foreign_item_refused() -> None:
     """F8 (tool layer): a foreign item is refused via UnsupportedConfigurationError,
@@ -844,6 +897,16 @@ async def test_create_calendar_event_is_blocked_by_the_write_gate() -> None:
     assert pool.calls == []
 
 
+async def test_delete_calendar_event_refused_when_writes_disabled() -> None:
+    registry, pool = create_registry(_config(False), create_discovered_family())
+
+    result = await registry._delete_calendar_event("event/1_5", "2026-09-25")
+
+    assert isinstance(result, ErrorResponse)
+    assert result.error_code == "writes_disabled"
+    assert pool.calls == []
+
+
 @pytest.mark.asyncio
 async def test_c15_create_calendar_event_defaults_to_everyone() -> None:
     """C15: omitting assigned_to now means everyone (the old self-only default
@@ -868,10 +931,11 @@ async def test_c15_create_calendar_event_defaults_to_everyone() -> None:
     assert result.start == "2026-10-06T10:00:00+11:00"
     assert result.end == "2026-10-06T11:00:00+11:00"
     assert [(call[1], call[3]) for call in pool.calls] == [
+        ("settingsgetperfamily", "write"),  # the member's default reminder
         ("evtcreate", "write"),
         ("evtlistinterval", "write"),
     ]
-    form = pool.calls[0][2]
+    form = _sent(pool, "evtcreate")
     assert form["isToAll"] == "true"
     assert form["attendee.0.accountId"] == "acct/1"
     assert form["attendee.1.accountId"] == "acct/2"
@@ -898,10 +962,63 @@ async def test_c15_naming_only_the_signed_in_member_sends_the_single_attendee_fo
     assert result.assigned_to == ("Test Member",)
     assert result.assigned_to_everyone is False
 
-    form = pool.calls[0][2]
+    form = _sent(pool, "evtcreate")
     assert form["isToAll"] == "false"
     assert form["attendee.0.accountId"] == "acct/1"
     assert not any(key.startswith("attendee.1") for key in form)
+
+
+@pytest.mark.asyncio
+async def test_create_calendar_event_all_day_with_attendees_and_reminders() -> None:
+    """An all-day event carries the attendee form and the requested reminders,
+    and is confirmed by a readback of its dates."""
+    registry, pool = create_registry(_writes_config(True), create_discovered_family())
+
+    result = await registry._create_calendar_event(
+        "Kita geschlossen",
+        "2026-10-06",
+        "2026-10-07",
+        all_day=True,
+        assigned_to=["Test Member"],
+        reminders=["2 hours"],
+    )
+
+    assert isinstance(result, CreateCalendarEventResponse)
+    assert result.outcome == "confirmed"
+    assert result.all_day is True
+    assert (result.start, result.end) == ("2026-10-06", "2026-10-07")
+    assert result.reminders == ("2 HOUR",)
+    assert "settingsgetperfamily" not in [call[1] for call in pool.calls]
+    form = _sent(pool, "evtcreate")
+    assert form["allDay"] == "true"
+    assert form["startDate"] == "2026-10-06T00:00:00"
+    assert form["endDate"] == "2026-10-07T23:59:59"
+    assert form["isToAll"] == "false"
+    assert form["reminderList.0.reminderUnit"] == "HOUR"
+
+
+@pytest.mark.asyncio
+async def test_create_calendar_event_uses_the_members_default_reminder() -> None:
+    class SettingsPool(FakeSessionPool):
+        async def call(
+            self, principal: Principal, endpoint: str, fields: dict[str, str], read_write: str
+        ) -> object:
+            if endpoint == "settingsgetperfamily":
+                self.calls.append((principal.subject, endpoint, fields, read_write))
+                return {"defaultReminderUnit": "DAY", "defaultReminderValue": "1"}
+            return await super().call(principal, endpoint, fields, read_write)
+
+    registry, _ = create_registry(_writes_config(True), create_discovered_family())
+    pool = SettingsPool()
+    registry._session_pool = pool  # type: ignore[assignment]
+
+    result = await registry._create_calendar_event("Dentist", "2026-10-06T10:00")
+
+    assert isinstance(result, CreateCalendarEventResponse)
+    assert result.outcome == "confirmed"
+    assert result.end == "2026-10-06T11:00:00+11:00"  # one hour by default
+    assert result.reminders == ("1 DAY",)
+    assert _sent(pool, "evtcreate")["reminderList.0.reminderUnit"] == "DAY"
 
 
 @pytest.mark.asyncio
@@ -914,8 +1031,8 @@ async def test_create_calendar_event_honours_an_explicit_timezone() -> None:
 
     assert isinstance(result, CreateCalendarEventResponse)
     assert result.outcome == "confirmed"
-    assert pool.calls[0][2]["startDate"] == "2026-10-06T10:00:00+01:00"
-    assert pool.calls[0][2]["timeZone"] == "Europe/London"
+    assert _sent(pool, "evtcreate")["startDate"] == "2026-10-06T10:00:00+01:00"
+    assert _sent(pool, "evtcreate")["timeZone"] == "Europe/London"
 
 
 @pytest.mark.asyncio
@@ -1121,7 +1238,7 @@ async def test_create_calendar_event_reports_a_refused_create() -> None:
 
     assert isinstance(result, ErrorResponse)
     assert result.error_code == "upstream_rejected"
-    assert [call[1] for call in pool.calls] == ["evtcreate"]
+    assert [call[1] for call in pool.calls if call[1] != "settingsgetperfamily"] == ["evtcreate"]
 
 
 @pytest.mark.asyncio
@@ -1137,7 +1254,7 @@ async def test_create_calendar_event_is_registered_as_a_write_tool() -> None:
     tool = tools["create_calendar_event"]
     assert tool.annotations is not None
     assert tool.annotations.read_only_hint is False
-    assert tool.input_schema["required"] == ["title", "start", "end"]
+    assert tool.input_schema["required"] == ["title", "start"]
 
 
 @pytest.mark.asyncio
@@ -1146,6 +1263,159 @@ async def test_e2_set_calendar_event_attendees_is_blocked_by_the_write_gate() ->
     registry, pool = create_registry(_writes_config(False), create_discovered_family())
 
     result = await registry._set_calendar_event_attendees("event/1", "2026-10-06")
+
+    assert isinstance(result, ErrorResponse)
+    assert result.error_code == "writes_disabled"
+    assert pool.calls == []
+
+
+@pytest.mark.parametrize(
+    ("start", "end", "all_day"),
+    [
+        ("not-a-date", None, False),
+        ("2026-09-25", None, False),  # timed event needs a time
+        ("2026-09-25T14:00", None, True),  # all-day event takes a bare date
+        ("2026-09-25T14:00", "2026-09-25", False),
+    ],
+)
+async def test_create_calendar_event_rejects_bad_times_with_zero_calls(
+    start: str, end: str | None, all_day: bool
+) -> None:
+    registry, pool = create_registry(_config(True), create_discovered_family())
+
+    result = await registry._create_calendar_event("X", start, end=end, all_day=all_day)
+
+    assert isinstance(result, ErrorResponse)
+    assert result.error_code == "invalid_event"
+    assert pool.calls == []
+
+
+async def test_delete_calendar_event_rejects_bad_date_with_zero_calls() -> None:
+    registry, pool = create_registry(_config(True), create_discovered_family())
+
+    result = await registry._delete_calendar_event("event/1_5", "25.09.2026")
+
+    assert isinstance(result, ErrorResponse)
+    assert result.error_code == "invalid_argument"
+    assert pool.calls == []
+
+
+def _parsed(raw: dict) -> object:
+    from familywall_mcp.familywall.calendar import parse_events
+
+    return parse_events([raw]).events[0]
+
+
+def test_event_view_timed_event_in_local_time() -> None:
+    from tests.support.calendar_fixtures import timed_event
+
+    from familywall_mcp.tools.registry import _event_view
+
+    view = _event_view(_parsed(timed_event()), "Europe/Berlin", create_discovered_family())
+
+    assert view == {
+        "occurrence_id": "evt-timed-001",
+        "title": "Team standup",
+        "all_day": False,
+        "start": "2026-09-14T11:30:00+02:00",
+        "end": "2026-09-14T12:00:00+02:00",
+        "location": None,
+        "description": None,
+        "recurring": False,
+        "reminders": [],
+        "assigned_to": [],
+        "assigned_to_everyone": None,
+        "unresolved_members": 0,
+    }
+
+
+def test_event_view_all_day_event_uses_dates() -> None:
+    from tests.support.calendar_fixtures import multiday_all_day_event
+
+    from familywall_mcp.tools.registry import _event_view
+
+    view = _event_view(
+        _parsed(multiday_all_day_event()), "Europe/Berlin", create_discovered_family()
+    )
+
+    assert view["all_day"] is True
+    assert view["start"] == "2026-09-20"
+    assert view["end"] == "2026-09-23"
+
+
+def test_event_view_carries_location_description_and_recurrence() -> None:
+    from tests.support.calendar_fixtures import timed_event
+
+    from familywall_mcp.tools.registry import _event_view
+
+    raw = {
+        **timed_event(),
+        "where": "Praxis",
+        "description": "Kontrolle",
+        "recurrency": "WEEKLY",
+        "rrule": "FREQ=WEEKLY",
+    }
+    view = _event_view(_parsed(raw), "Europe/Berlin", create_discovered_family())
+
+    assert view["location"] == "Praxis"
+    assert view["description"] == "Kontrolle"
+    assert view["recurring"] is True
+
+
+def test_event_view_blank_location_is_none() -> None:
+    from tests.support.calendar_fixtures import timed_event
+
+    from familywall_mcp.tools.registry import _event_view
+
+    view = _event_view(
+        _parsed({**timed_event(), "where": "", "description": ""}),
+        "UTC",
+        create_discovered_family(),
+    )
+
+    assert view["location"] is None
+    assert view["description"] is None
+
+
+async def test_get_calendar_events_single_day_default() -> None:
+    registry, _ = create_registry(_config(False), create_discovered_family())
+
+    result = await registry._get_calendar_events("2026-09-28")
+
+    assert not isinstance(result, ErrorResponse)
+    assert [d["day"] for d in result.days] == ["2026-09-28"]
+    assert result.resolved_timezone == "Australia/Sydney"
+
+
+async def test_get_calendar_events_range() -> None:
+    registry, _ = create_registry(_config(False), create_discovered_family())
+
+    result = await registry._get_calendar_events("2026-10-01", "2026-10-03")
+
+    assert not isinstance(result, ErrorResponse)
+    assert [d["day"] for d in result.days] == ["2026-10-01", "2026-10-02", "2026-10-03"]
+
+
+@pytest.mark.parametrize(
+    ("start", "end"),
+    [("01.10.2026", None), ("2026-10-01T10:00", None), ("2026-10-03", "2026-10-01")],
+)
+async def test_get_calendar_events_rejects_bad_input_with_zero_calls(
+    start: str, end: str | None
+) -> None:
+    registry, pool = create_registry(_config(False), create_discovered_family())
+
+    result = await registry._get_calendar_events(start, end)
+
+    assert isinstance(result, ErrorResponse)
+    assert result.error_code == "invalid_argument"
+    assert pool.calls == []
+
+
+async def test_update_calendar_event_refused_when_writes_disabled() -> None:
+    registry, pool = create_registry(_config(False), create_discovered_family())
+
+    result = await registry._update_calendar_event("event/1_5", title="Neu")
 
     assert isinstance(result, ErrorResponse)
     assert result.error_code == "writes_disabled"
@@ -1475,3 +1745,86 @@ async def test_t18_get_list_items_maps_assignment_to_names_and_counts_unresolved
     serialised = result.model_dump_json()
     assert "acct/1" not in serialised
     assert "acct/unknown" not in serialised
+
+
+@pytest.mark.parametrize("start", ["07.10.2026", "2026-10-07 14:00x", "morgen"])
+async def test_update_calendar_event_rejects_bad_times_with_zero_calls(start: str) -> None:
+    registry, pool = create_registry(_config(True), create_discovered_family())
+
+    result = await registry._update_calendar_event("event/1_5", start=start)
+
+    assert isinstance(result, ErrorResponse)
+    assert result.error_code == "invalid_argument"
+    assert pool.calls == []
+
+
+def test_update_time_argument_accepts_dates_and_local_times() -> None:
+    from familywall_mcp.tools.registry import _parse_date_or_time
+
+    assert _parse_date_or_time("2026-10-07", "Europe/Berlin") == date(2026, 10, 7)
+    parsed = _parse_date_or_time("2026-10-07T14:30", "Europe/Berlin")
+    assert isinstance(parsed, datetime)
+    assert parsed.isoformat() == "2026-10-07T14:30:00+02:00"
+
+
+@pytest.mark.parametrize(
+    ("method", "args"),
+    [
+        ("_update_list_item", ("task/1", "Neu")),
+        ("_delete_list_item", ("task/1", "Milch")),
+        ("_delete_list", ("taskList/9", "Camping trip (1)")),
+        ("_create_list", ("Holiday packing",)),
+        ("_move_list_item", ("task/1", "taskList/2")),
+    ],
+)
+async def test_list_edit_tools_refused_when_writes_disabled(method: str, args: tuple) -> None:
+    registry, pool = create_registry(_config(False), create_discovered_family())
+
+    result = await getattr(registry, method)(*args)
+
+    assert isinstance(result, ErrorResponse)
+    assert result.error_code == "writes_disabled"
+    assert pool.calls == []
+
+
+def test_parse_reminders_accepts_common_spellings() -> None:
+    from familywall_mcp.familywall.calendar import Reminder
+    from familywall_mcp.tools.registry import _parse_reminders
+
+    assert _parse_reminders(["30 MINUTE", "2 hours", "1 day", "0 minutes"]) == (
+        Reminder(unit="MINUTE", value=30),
+        Reminder(unit="HOUR", value=2),
+        Reminder(unit="DAY", value=1),
+        Reminder(unit="MINUTE", value=0),
+    )
+    assert _parse_reminders([]) == ()
+
+
+@pytest.mark.parametrize("bad", ["soon", "1 week", "-5 minutes", "minutes 30", ""])
+def test_parse_reminders_rejects_unknown_forms(bad: str) -> None:
+    from familywall_mcp.tools.registry import _parse_reminders
+
+    with pytest.raises(ValueError):
+        _parse_reminders([bad])
+
+
+async def test_create_calendar_event_rejects_bad_reminder_with_zero_calls() -> None:
+    registry, pool = create_registry(_config(True), create_discovered_family())
+
+    result = await registry._create_calendar_event("X", "2026-10-01T14:00", reminders=["bald"])
+
+    assert isinstance(result, ErrorResponse)
+    assert result.error_code == "invalid_event"
+    assert pool.calls == []
+
+
+def test_event_view_lists_reminders() -> None:
+    from tests.support.calendar_fixtures import timed_event
+
+    from familywall_mcp.tools.registry import _event_view
+
+    raw = {
+        **timed_event(),
+        "reminderList": [{"reminderType": "SNOOZE", "reminderUnit": "DAY", "reminderValue": "1"}],
+    }
+    assert _event_view(_parsed(raw), "UTC", create_discovered_family())["reminders"] == ["1 DAY"]

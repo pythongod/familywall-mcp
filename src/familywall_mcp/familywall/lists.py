@@ -22,6 +22,17 @@ class ListType(StrEnum):
     OTHER = "OTHER"
 
 
+# FamilyWall's two built-in lists carry an untranslated localization key as their
+# `name` ("SYS-CAT-SHOPPINGLIST", "SYS-CAT-TODOS"); the web and mobile clients
+# resolve it against the account's locale before display. Nothing in the payload
+# carries the resolved string, so map the keys to the names this account's UI
+# shows. Keys absent from this map pass through unchanged.
+SYSTEM_LIST_DISPLAY_NAMES = {
+    "SYS-CAT-SHOPPINGLIST": "Einkaufen 🛒",
+    "SYS-CAT-TODOS": "Zu erledigen ✅",
+}
+
+
 class ShoppingList(DomainModel):
     """A shopping list summary from the wire protocol."""
 
@@ -230,6 +241,8 @@ def parse_list_summaries(payload: object) -> tuple[ShoppingList, ...]:
             raise MalformedPayloadError()
 
         _validate_prefix(meta_id, "taskList/")
+
+        name = SYSTEM_LIST_DISPLAY_NAMES.get(name, name)
 
         # Type handling: preserve raw, compute known
         type_raw = item.get("taskListType", "")
@@ -572,3 +585,69 @@ def build_mark_item_fields(item_id: str, completed: bool) -> dict[str, str]:
         "a00taskId": item_id,
         "a00complete": "true" if completed else "false",
     }
+
+
+def build_update_item_fields(item_id: str, text: str) -> dict[str, str]:
+    """Build taskupdate2 fields that change only an item's text.
+
+    taskupdate2 is partial: live evidence (2026-09-29) showed a text-only update
+    leaving the item's completion, description, due date and list untouched.
+
+    Raises:
+        ValueError: If the id is not an item identifier.
+    """
+    _require_prefix(item_id, "task/")
+    return {"partnerScope": "Family", "taskId": item_id, "text": text}
+
+
+def build_delete_item_fields(item_id: str) -> dict[str, str]:
+    """Build taskdelete fields.
+
+    taskdelete removes list items only, unlike the web app's generic metadelete,
+    which deletes any object by id.
+
+    Raises:
+        ValueError: If the id is not an item identifier.
+    """
+    _require_prefix(item_id, "task/")
+    return {"partnerScope": "Family", "a00taskId": item_id}
+
+
+def build_delete_list_fields(list_id: str) -> dict[str, str]:
+    """Build taskdeletelist fields, which delete a list together with its items.
+
+    Raises:
+        ValueError: If the id is not a list identifier.
+    """
+    _require_prefix(list_id, "taskList/")
+    return {"partnerScope": "Family", "a00id": list_id}
+
+
+def _require_prefix(id_str: str, prefix: str) -> None:
+    if not id_str.startswith(prefix):
+        raise ValueError(f"expected an identifier starting with {prefix!r}")
+
+
+def build_create_list_fields(name: str, list_type: ListType) -> dict[str, str]:
+    """Build taskcreatelist fields for a new list of `list_type`.
+
+    Live evidence (2026-09-29): `a00name` and `a00taskListType=TODOS` return the
+    new list object with its `metaId`.
+
+    Raises:
+        ValueError: For a blank name or the OTHER type.
+    """
+    if not name.strip():
+        raise ValueError("a list needs a name")
+    if list_type is ListType.OTHER:
+        raise ValueError("only shopping and to-do lists can be created")
+    return {"partnerScope": "Family", "a00name": name, "a00taskListType": list_type.value}
+
+
+def parse_created_list_id(payload: object) -> str | None:
+    """The new list's metaId from a taskcreatelist response, or None if absent."""
+    if isinstance(payload, dict):
+        value = payload.get("metaId")
+        if isinstance(value, str) and value.startswith("taskList/"):
+            return value
+    return None

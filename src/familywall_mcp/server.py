@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import contextlib
+import logging
 import sys
 from collections.abc import Awaitable, Callable
 from datetime import UTC, datetime
@@ -28,11 +29,13 @@ from familywall_mcp.config import AppConfig, RuntimeMode
 from familywall_mcp.credentials import EnvCredentialProvider, HostedCredentialProvider
 from familywall_mcp.errors import FamilyWallError
 from familywall_mcp.familywall.client import FamilyWallSession
+from familywall_mcp.feed import CalendarFeed, RedactQueryTokens
 from familywall_mcp.interfaces import CredentialProvider
 from familywall_mcp.models import Principal
 from familywall_mcp.services.principal_context import (
     FixedContextResolver,
     HostedContextResolver,
+    PrincipalContext,
     build_principal_context,
 )
 from familywall_mcp.services.session import SessionPool
@@ -249,6 +252,15 @@ def build_hosted_app(config: AppConfig) -> HostedApp:
     async def health(_request: Request) -> Response:
         return PlainTextResponse("ok")
 
+    async def load_feed_context(principal: Principal) -> PrincipalContext:
+        return await build_principal_context(principal, session_pool)
+
+    calendar_feed = CalendarFeed(config, load_feed_context)
+
+    @mcp_server.custom_route("/calendar.ics", methods=["GET"])  # type: ignore[untyped-decorator]
+    async def calendar_ics(request: Request) -> Response:
+        return await calendar_feed.handle(request)
+
     # Without an explicit transport_security, the SDK auto-enables DNS-rebinding
     # protection scoped to localhost only (its `streamable_http_app` default
     # `host="127.0.0.1"`), which would reject every real request in
@@ -300,6 +312,9 @@ async def _run_hosted(config: AppConfig) -> int:
             port=config.port,
             log_level="info",  # noqa: S104
         )
+        # After Config(), which (re)configures uvicorn's loggers: the feed's
+        # token travels in the query string, so keep it out of the access log.
+        logging.getLogger("uvicorn.access").addFilter(RedactQueryTokens())
         server = uvicorn.Server(uvicorn_config)
         await server.serve()
         return 0

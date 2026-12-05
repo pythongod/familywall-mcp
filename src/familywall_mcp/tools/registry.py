@@ -2,23 +2,40 @@
 
 from __future__ import annotations
 
-import datetime
+import re
 import uuid
-from datetime import date
+from collections.abc import Awaitable, Callable
+from datetime import date, datetime, timedelta
+from datetime import date as date_
 from typing import Literal
+from zoneinfo import ZoneInfo
 
 from mcp.server import MCPServer
+from mcp.server.auth.middleware.auth_context import get_access_token
 from mcp.types import ToolAnnotations
 from pydantic import ValidationError
 
+from familywall_mcp.auth.provider import READ_ONLY_SCOPE
 from familywall_mcp.config import AppConfig
 from familywall_mcp.errors import FamilyWallError
-from familywall_mcp.familywall.calendar import CalendarEvent
+from familywall_mcp.familywall.calendar import (
+    CalendarEvent,
+    Reminder,
+    TimedSpan,
+    typed_reminders,
+)
 from familywall_mcp.familywall.discovery import DiscoveredFamily
-from familywall_mcp.familywall.lists import ListItem
+from familywall_mcp.familywall.lists import ListItem, ListType
 from familywall_mcp.interfaces import ReceiptRepository
 from familywall_mcp.models import DomainModel, Principal
-from familywall_mcp.services.calendar import CalendarService, NewTimedEvent
+from familywall_mcp.services.calendar import (
+    CalendarService,
+    NewAllDayEvent,
+    NewTimedEvent,
+    WeekOverview,
+)
+from familywall_mcp.services.calendar_writes import CalendarWriteService
+from familywall_mcp.services.list_edits import ListEditService, ListWriteResult
 from familywall_mcp.services.lists import ListService
 from familywall_mcp.services.members import (
     MemberSelectionError,
@@ -106,6 +123,19 @@ class GetWeekOverviewResponse(DomainModel):
     days: tuple[object, ...]  # Contains DayAgenda objects
 
 
+class GetCalendarEventsResponse(DomainModel):
+    """Response from get_calendar_events."""
+
+    family_name: str
+    resolved_timezone: str
+    range_start: str
+    range_end: str
+    total_events: int
+    complete: bool
+    notes: tuple[str, ...]
+    days: tuple[object, ...]
+
+
 class AddListItemResponse(DomainModel):
     """Response from add_list_item."""
 
@@ -143,6 +173,15 @@ class SetListItemAssigneesResponse(DomainModel):
     mismatched_fields: tuple[str, ...] = ()
 
 
+class ListWriteResponse(DomainModel):
+    """Response from the list edit, move, create and delete tools."""
+
+    family_name: str
+    outcome: str
+    list_id: str | None = None
+    """For create_list: the new list's id."""
+
+
 class CreateCalendarEventResponse(DomainModel):
     """Response from create_calendar_event."""
 
@@ -153,8 +192,11 @@ class CreateCalendarEventResponse(DomainModel):
     """Display names only, never account IDs; every member's name for everyone."""
     assigned_to_everyone: bool
     timezone: str
-    start: str  # local ISO datetime as requested
-    end: str
+    all_day: bool = False
+    start: str  # local ISO datetime as requested, or a date for an all-day event
+    end: str  # exclusive end; for an all-day event the inclusive last day
+    reminders: tuple[str, ...] | None = None
+    """The reminders sent, after resolving the member's default."""
     # Populated if and only if outcome is mismatched:
     mismatched_fields: tuple[str, ...] = ()
     actual_start: str | None = None  # what the readback shows
@@ -172,6 +214,14 @@ class SetCalendarEventAttendeesResponse(DomainModel):
     assigned_to_everyone: bool
     # Populated if and only if outcome is mismatched:
     mismatched_fields: tuple[str, ...] = ()
+
+
+class CalendarEventWriteResponse(DomainModel):
+    """Response from update_calendar_event and delete_calendar_event."""
+
+    family_name: str
+    outcome: str
+    event_id: str | None
 
 
 class ErrorResponse(DomainModel):
@@ -225,7 +275,11 @@ class ToolRegistry:
         # Read tools
         server.tool(
             name="get_connection_status",
-            description="Get the connection status and authenticated member's timezone.",
+            description=(
+                "Get the connection status and authenticated member's timezone. "
+                "writes_enabled says whether this client may change anything; it is "
+                "false for read-only access."
+            ),
             annotations=ToolAnnotations(read_only_hint=True),
         )(self._get_connection_status)
 
@@ -243,7 +297,11 @@ class ToolRegistry:
 
         server.tool(
             name="get_week_overview",
-            description="Get a weekly calendar overview.",
+            description=(
+                "Get a weekly calendar overview. Each event has its local start and "
+                "end (dates for all-day events), location, description, and whether "
+                "it belongs to a recurring series."
+            ),
             annotations=ToolAnnotations(read_only_hint=True),
         )(self._get_week_overview)
 
@@ -256,6 +314,17 @@ class ToolRegistry:
             ),
             annotations=ToolAnnotations(read_only_hint=True),
         )(self._list_family_members)
+
+        server.tool(
+            name="get_calendar_events",
+            description=(
+                "Get calendar events for one day or an inclusive range of days "
+                "('YYYY-MM-DD'; end_date defaults to start_date, at most 62 days), "
+                "grouped by local day, with the same event details as "
+                "get_week_overview."
+            ),
+            annotations=ToolAnnotations(read_only_hint=True),
+        )(self._get_calendar_events)
 
         # Write tools
         server.tool(
@@ -289,18 +358,72 @@ class ToolRegistry:
         )(self._set_list_item_assignees)
 
         server.tool(
+            name="update_list_item",
+            description=(
+                "Change the text of a list item by its item_id. Its checked state, "
+                "list, category, due date and everything else stay as they are."
+            ),
+            annotations=ToolAnnotations(read_only_hint=False, destructive_hint=False),
+        )(self._update_list_item)
+
+        server.tool(
+            name="delete_list_item",
+            description=(
+                "Delete one list item by its item_id. There is no undo, so expected_text "
+                "must repeat the item's current text; a mismatch deletes nothing."
+            ),
+            annotations=ToolAnnotations(read_only_hint=False, destructive_hint=True),
+        )(self._delete_list_item)
+
+        server.tool(
+            name="delete_list",
+            description=(
+                "Delete a whole list, including all its items, by its list_id. There "
+                "is no undo, so expected_name must repeat the list's current name; a "
+                "mismatch deletes nothing. FamilyWall's built-in shopping and to-do "
+                "lists are refused."
+            ),
+            annotations=ToolAnnotations(read_only_hint=False, destructive_hint=True),
+        )(self._delete_list)
+
+        server.tool(
+            name="create_list",
+            description=(
+                "Create a new, empty list with the given name. kind is 'todo' "
+                "(default) or 'shopping'. Returns the new list_id. Pass an "
+                "idempotency_key so a retry cannot create a duplicate list."
+            ),
+            annotations=ToolAnnotations(read_only_hint=False, destructive_hint=False),
+        )(self._create_list)
+
+        server.tool(
+            name="move_list_item",
+            description=(
+                "Move a list item, by its item_id, to another list (target_list_id "
+                "from list_shopping_lists). Its text, checked state and everything "
+                "else stay as they are."
+            ),
+            annotations=ToolAnnotations(read_only_hint=False, destructive_hint=False),
+        )(self._move_list_item)
+
+        server.tool(
             name="create_calendar_event",
             description=(
-                "Create one timed, non-recurring event on the family calendar. "
-                "assigned_to takes member names exactly as list_family_members shows them "
-                "(display or first name); omit it, or pass an empty list, to assign "
-                "everyone in the family. start and end are local times such as "
-                "2026-10-06T10:00 in timezone (default: the member's FamilyWall timezone), "
-                "or RFC 3339 times with an offset. The event gets FamilyWall's default "
-                "30-minute reminder. All-day and recurring events are not supported. "
-                "Outcome is confirmed only when a readback matches the request; mismatched "
-                "means the event exists but differs. Without idempotency_key, retries will "
-                "create duplicate events."
+                "Create one non-recurring event on the family calendar. assigned_to "
+                "takes member names exactly as list_family_members shows them (display "
+                "or first name); omit it, or pass an empty list, to assign everyone in "
+                "the family. Timed event: start and optional end (default: one hour "
+                "later) as local times such as 2026-10-06T10:00 in timezone (default: "
+                "the member's FamilyWall timezone), or RFC 3339 times with an offset. "
+                "All-day event: all_day=true with start and optional inclusive end as "
+                "YYYY-MM-DD. Without reminders the event gets what the FamilyWall apps "
+                "would give it: the member's own default reminder for a timed event, a "
+                "reminder at the start of the day for an all-day one. reminders takes "
+                "values like '30 minutes', '2 hours', '1 day'; an empty list means no "
+                "reminder. Recurring events are not supported. Outcome is confirmed only "
+                "when a readback matches the request; mismatched means the event exists "
+                "but differs. Without idempotency_key, retries will create duplicate "
+                "events."
             ),
             annotations=ToolAnnotations(read_only_hint=False, destructive_hint=False),
         )(self._create_calendar_event)
@@ -324,6 +447,52 @@ class ToolRegistry:
             annotations=ToolAnnotations(read_only_hint=False, destructive_hint=False),
         )(self._set_calendar_event_attendees)
 
+        server.tool(
+            name="update_calendar_event",
+            description=(
+                "Change the title, time, location, description or reminders of a "
+                "calendar event, by its occurrence_id. Only the given fields change; "
+                "attendees and everything else stay as they are. For a timed event give "
+                "start/end as local 'YYYY-MM-DDTHH:MM'; for an all-day event as "
+                "'YYYY-MM-DD'. A new start without a new end moves the event and keeps "
+                "its length. An empty string clears the location or description. "
+                "reminders replaces all reminders (values like '30 minutes', '1 day'; an "
+                "empty list removes them). An occurrence of a recurring series is "
+                "refused unless only_this_occurrence=true, which changes just that "
+                "occurrence (it becomes its own event with a new event_id, returned); "
+                "the rest of the series is never changed."
+            ),
+            annotations=ToolAnnotations(read_only_hint=False, destructive_hint=False),
+        )(self._update_calendar_event)
+
+        server.tool(
+            name="delete_calendar_event",
+            description=(
+                "Delete a calendar event. Takes the event's occurrence_id from "
+                "get_week_overview and the day it is on ('YYYY-MM-DD'). An occurrence of "
+                "a recurring series is refused unless only_this_occurrence=true, which "
+                "deletes just that occurrence; a whole series is never deleted."
+            ),
+            annotations=ToolAnnotations(read_only_hint=False, destructive_hint=True),
+        )(self._delete_calendar_event)
+
+    def _write_refusal(self) -> ErrorResponse | None:
+        """Why a write must be refused before any upstream call, or None to allow it.
+
+        Writes need the server-wide gate, and, in hosted mode, a token without
+        the read-only scope that read-only agent tokens carry.
+        """
+        if not self._config.enable_writes:
+            return _writes_disabled()
+        token = get_access_token()
+        if token is not None and READ_ONLY_SCOPE in token.scopes:
+            return ErrorResponse(
+                error_code="read_only_token",
+                error_message="This client's access is read-only; nothing was changed.",
+                error_recovery="Ask the person to make this change themselves.",
+            )
+        return None
+
     async def _get_connection_status(self) -> ConnectionStatusResponse | ErrorResponse:
         """Get the connection status and authenticated member's timezone.
 
@@ -336,7 +505,9 @@ class ToolRegistry:
                 family_name=ctx.discovered_family.name,
                 member_count=len(ctx.discovered_family.members),
                 authenticated_member_timezone=ctx.authenticated_member_timezone,
-                writes_enabled=self._config.enable_writes,
+                # Per caller: a read-only agent token cannot write even when the
+                # server-wide gate is open.
+                writes_enabled=self._write_refusal() is None,
             )
         except FamilyWallError as exc:
             return ErrorResponse(
@@ -425,15 +596,47 @@ class ToolRegistry:
                 total_events=overview.total_events,
                 complete=overview.complete,
                 notes=overview.notes,
-                days=tuple(
-                    {
-                        "day": str(day_agenda.day),
-                        "events": [
-                            _event_view(evt, ctx.discovered_family) for evt in day_agenda.events
-                        ],
-                    }
-                    for day_agenda in overview.days
-                ),
+                days=_day_views(overview, resolved_timezone, ctx.discovered_family),
+            )
+        except FamilyWallError as exc:
+            return ErrorResponse(
+                error_code=exc.info.code,
+                error_message=exc.info.message,
+                error_recovery=exc.info.recovery,
+            )
+
+    async def _get_calendar_events(
+        self,
+        start_date: str,
+        end_date: str | None = None,
+    ) -> GetCalendarEventsResponse | ErrorResponse:
+        """Get calendar events for an inclusive range of local days."""
+        try:
+            first = _parse_date(start_date)
+            last = _parse_date(end_date) if end_date else first
+        except ValueError as exc:
+            return _invalid_range(str(exc))
+        if last < first:
+            return _invalid_range("The range ends before it starts.")
+
+        try:
+            _principal, ctx = await self._context_resolver.resolve()
+            timezone = ctx.authenticated_member_timezone
+            try:
+                overview = await ctx.calendar_service.get_range_overview(
+                    first, last, timezone, ctx.family_context.calendar_id
+                )
+            except ValueError as exc:
+                return _invalid_range(str(exc))
+            return GetCalendarEventsResponse(
+                family_name=ctx.discovered_family.name,
+                resolved_timezone=overview.timezone,
+                range_start=overview.range_start.isoformat(),
+                range_end=overview.range_end.isoformat(),
+                total_events=overview.total_events,
+                complete=overview.complete,
+                notes=overview.notes,
+                days=_day_views(overview, overview.timezone, ctx.discovered_family),
             )
         except FamilyWallError as exc:
             return ErrorResponse(
@@ -502,12 +705,8 @@ class ToolRegistry:
             AddListItemResponse on success, or ErrorResponse on failure.
         """
         # Write gate: check if writes are enabled BEFORE any upstream call
-        if not self._config.enable_writes:
-            return ErrorResponse(
-                error_code="writes_disabled",
-                error_message="Write operations are disabled.",
-                error_recovery="Set FAMILYWALL_ENABLE_WRITES=true to enable writes.",
-            )
+        if (refusal := self._write_refusal()) is not None:
+            return refusal
 
         try:
             principal, ctx = await self._context_resolver.resolve()
@@ -576,12 +775,8 @@ class ToolRegistry:
             SetListItemCheckedResponse on success, or ErrorResponse on failure.
         """
         # Write gate: check if writes are enabled BEFORE any upstream call
-        if not self._config.enable_writes:
-            return ErrorResponse(
-                error_code="writes_disabled",
-                error_message="Write operations are disabled.",
-                error_recovery="Set FAMILYWALL_ENABLE_WRITES=true to enable writes.",
-            )
+        if (refusal := self._write_refusal()) is not None:
+            return refusal
 
         try:
             principal, ctx = await self._context_resolver.resolve()
@@ -637,12 +832,8 @@ class ToolRegistry:
             SetListItemAssigneesResponse on success, or ErrorResponse on failure.
         """
         # Write gate: check if writes are enabled BEFORE any upstream call
-        if not self._config.enable_writes:
-            return ErrorResponse(
-                error_code="writes_disabled",
-                error_message="Write operations are disabled.",
-                error_recovery="Set FAMILYWALL_ENABLE_WRITES=true to enable writes.",
-            )
+        if (refusal := self._write_refusal()) is not None:
+            return refusal
 
         try:
             principal, ctx = await self._context_resolver.resolve()
@@ -678,26 +869,153 @@ class ToolRegistry:
                 error_recovery=exc.info.recovery,
             )
 
+    async def _update_list_item(
+        self,
+        item_id: str,
+        text: str,
+        idempotency_key: str | None = None,
+    ) -> ListWriteResponse | ErrorResponse:
+        """Change a list item's text. Zero upstream calls when writes are disabled."""
+        if (refusal := self._write_refusal()) is not None:
+            return refusal
+        return await self._list_edit(
+            lambda service, principal, op_id, family_id: service.update_item_text(
+                principal, item_id, text, op_id, self._receipt_repository, family_id
+            ),
+            idempotency_key,
+        )
+
+    async def _delete_list_item(
+        self,
+        item_id: str,
+        expected_text: str,
+        idempotency_key: str | None = None,
+    ) -> ListWriteResponse | ErrorResponse:
+        """Delete one list item. Zero upstream calls when writes are disabled."""
+        if (refusal := self._write_refusal()) is not None:
+            return refusal
+        return await self._list_edit(
+            lambda service, principal, op_id, family_id: service.delete_item(
+                principal, item_id, expected_text, op_id, self._receipt_repository, family_id
+            ),
+            idempotency_key,
+        )
+
+    async def _delete_list(
+        self,
+        list_id: str,
+        expected_name: str,
+        idempotency_key: str | None = None,
+    ) -> ListWriteResponse | ErrorResponse:
+        """Delete a whole list. Zero upstream calls when writes are disabled."""
+        if (refusal := self._write_refusal()) is not None:
+            return refusal
+        return await self._list_edit(
+            lambda service, principal, op_id, family_id: service.delete_list(
+                principal, list_id, expected_name, op_id, self._receipt_repository, family_id
+            ),
+            idempotency_key,
+        )
+
+    async def _create_list(
+        self,
+        name: str,
+        kind: Literal["todo", "shopping"] = "todo",
+        idempotency_key: str | None = None,
+    ) -> ListWriteResponse | ErrorResponse:
+        """Create a list. Zero upstream calls when writes are disabled."""
+        if (refusal := self._write_refusal()) is not None:
+            return refusal
+        list_type = ListType.SHOPPING if kind == "shopping" else ListType.TODOS
+        try:
+            principal, ctx = await self._context_resolver.resolve()
+            service = ListEditService(write_transport(self._session_pool, principal))
+            result = await service.create_list(
+                principal,
+                name,
+                list_type,
+                idempotency_key or str(uuid.uuid4()),
+                self._receipt_repository,
+                ctx.family_context.family_id,
+            )
+            return ListWriteResponse(
+                family_name=ctx.discovered_family.name,
+                outcome=result.outcome.value,
+                list_id=result.list_id,
+            )
+        except FamilyWallError as exc:
+            return ErrorResponse(
+                error_code=exc.info.code,
+                error_message=exc.info.message,
+                error_recovery=exc.info.recovery,
+            )
+
+    async def _move_list_item(
+        self,
+        item_id: str,
+        target_list_id: str,
+        idempotency_key: str | None = None,
+    ) -> ListWriteResponse | ErrorResponse:
+        """Move a list item. Zero upstream calls when writes are disabled."""
+        if (refusal := self._write_refusal()) is not None:
+            return refusal
+        return await self._list_edit(
+            lambda service, principal, op_id, family_id: service.move_item(
+                principal, item_id, target_list_id, op_id, self._receipt_repository, family_id
+            ),
+            idempotency_key,
+        )
+
+    async def _list_edit(
+        self,
+        operation: Callable[[ListEditService, Principal, str, str], Awaitable[ListWriteResult]],
+        idempotency_key: str | None,
+    ) -> ListWriteResponse | ErrorResponse:
+        try:
+            principal, ctx = await self._context_resolver.resolve()
+            service = ListEditService(write_transport(self._session_pool, principal))
+            result = await operation(
+                service,
+                principal,
+                idempotency_key or str(uuid.uuid4()),
+                ctx.family_context.family_id,
+            )
+            return ListWriteResponse(
+                family_name=ctx.discovered_family.name, outcome=result.outcome.value
+            )
+        except FamilyWallError as exc:
+            return ErrorResponse(
+                error_code=exc.info.code,
+                error_message=exc.info.message,
+                error_recovery=exc.info.recovery,
+            )
+
     async def _create_calendar_event(
         self,
         title: str,
         start: str,
-        end: str,
+        end: str | None = None,
+        all_day: bool = False,
         timezone: str | None = None,
         location: str | None = None,
         description: str | None = None,
         assigned_to: list[str] | None = None,
+        reminders: list[str] | None = None,
         idempotency_key: str | None = None,
     ) -> CreateCalendarEventResponse | ErrorResponse:
-        """Create a timed event on the family calendar, assigned per ``assigned_to``.
+        """Create one event on the family calendar, assigned per ``assigned_to``.
 
         If writes are disabled, returns an error response with zero upstream calls.
         Invalid input is rejected before any write.
 
         Args:
             title: The event title.
-            start: Local datetime in ``timezone``, or an RFC 3339 datetime with offset.
-            end: Exclusive end, in the same forms as ``start``.
+            start: Local datetime in ``timezone``, or an RFC 3339 datetime with
+                offset; a ``YYYY-MM-DD`` date when ``all_day``.
+            end: Exclusive end, in the same forms as ``start``; defaults to one
+                hour after ``start``. For an all-day event the inclusive last day,
+                defaulting to ``start``.
+            all_day: Whether this is an all-day event.
             timezone: IANA timezone; defaults to the authenticated member's timezone.
             location: Optional location.
             description: Optional description.
@@ -706,32 +1024,48 @@ class ToolRegistry:
                 family discovery before any write; a name unknown to that cache
                 triggers exactly one discovery refresh and a second resolution
                 attempt (never for an ambiguous or otherwise invalid name).
+            reminders: Values like ``"30 minutes"``; ``None`` for the member's
+                default, ``[]`` for none.
             idempotency_key: Optional operation ID for idempotency; generates UUID if not provided.
 
         Returns:
             CreateCalendarEventResponse on success, or ErrorResponse on failure.
         """
         # Write gate: check if writes are enabled BEFORE any upstream call
-        if not self._config.enable_writes:
-            return ErrorResponse(
-                error_code="writes_disabled",
-                error_message="Write operations are disabled.",
-                error_recovery="Set FAMILYWALL_ENABLE_WRITES=true to enable writes.",
-            )
+        if (refusal := self._write_refusal()) is not None:
+            return refusal
 
         try:
             principal, ctx = await self._context_resolver.resolve()
             resolved_timezone = timezone or ctx.authenticated_member_timezone
 
+            request: NewTimedEvent | NewAllDayEvent
             try:
-                request = NewTimedEvent(
-                    title=title,
-                    start=resolve_event_time(start, resolved_timezone),
-                    end=resolve_event_time(end, resolved_timezone),
-                    timezone=resolved_timezone,
-                    location=location,
-                    description=description,
-                )
+                wanted = _parse_reminders(reminders) if reminders is not None else None
+                if all_day:
+                    start_date = _parse_date(start)
+                    request = NewAllDayEvent(
+                        title=title,
+                        start_date=start_date,
+                        end_date=_parse_date(end) if end else start_date,
+                        timezone=resolved_timezone,
+                        location=location,
+                        description=description,
+                    )
+                else:
+                    start_at = resolve_event_time(start, resolved_timezone)
+                    request = NewTimedEvent(
+                        title=title,
+                        start=start_at,
+                        end=(
+                            resolve_event_time(end, resolved_timezone)
+                            if end
+                            else start_at + timedelta(hours=1)
+                        ),
+                        timezone=resolved_timezone,
+                        location=location,
+                        description=description,
+                    )
             except ValidationError as exc:
                 return _invalid_event("; ".join(error["msg"] for error in exc.errors()))
             except ValueError as exc:
@@ -752,8 +1086,13 @@ class ToolRegistry:
                 operation_id,
                 self._receipt_repository,
                 ctx.family_context,
+                reminders=wanted,
             )
 
+            if isinstance(request, NewAllDayEvent):
+                start_view, end_view = request.start_date.isoformat(), request.end_date.isoformat()
+            else:
+                start_view, end_view = request.start.isoformat(), request.end.isoformat()
             return CreateCalendarEventResponse(
                 family_name=ctx.discovered_family.name,
                 outcome=result.outcome.value,
@@ -761,8 +1100,14 @@ class ToolRegistry:
                 assigned_to=assignment.display_names,
                 assigned_to_everyone=assignment.to_all,
                 timezone=request.timezone,
-                start=request.start.isoformat(),
-                end=request.end.isoformat(),
+                all_day=all_day,
+                start=start_view,
+                end=end_view,
+                reminders=(
+                    tuple(r.label() for r in result.reminders)
+                    if result.reminders is not None
+                    else None
+                ),
                 mismatched_fields=result.mismatched_fields,
                 actual_start=result.actual_start,
                 actual_end=result.actual_end,
@@ -805,15 +1150,11 @@ class ToolRegistry:
             ordinary, one-off, timed, editable event on the family calendar).
         """
         # Write gate: check if writes are enabled BEFORE any upstream call
-        if not self._config.enable_writes:
-            return ErrorResponse(
-                error_code="writes_disabled",
-                error_message="Write operations are disabled.",
-                error_recovery="Set FAMILYWALL_ENABLE_WRITES=true to enable writes.",
-            )
+        if (refusal := self._write_refusal()) is not None:
+            return refusal
 
         try:
-            local_day = datetime.date.fromisoformat(date)
+            local_day = date_.fromisoformat(date)
         except ValueError:
             return ErrorResponse(
                 error_code="invalid_request",
@@ -849,6 +1190,120 @@ class ToolRegistry:
                 assigned_to=assignment.display_names,
                 assigned_to_everyone=assignment.to_all,
                 mismatched_fields=result.mismatched_fields,
+            )
+        except FamilyWallError as exc:
+            return ErrorResponse(
+                error_code=exc.info.code,
+                error_message=exc.info.message,
+                error_recovery=exc.info.recovery,
+            )
+
+    async def _update_calendar_event(
+        self,
+        event_id: str,
+        title: str | None = None,
+        start: str | None = None,
+        end: str | None = None,
+        location: str | None = None,
+        description: str | None = None,
+        reminders: list[str] | None = None,
+        only_this_occurrence: bool = False,
+        idempotency_key: str | None = None,
+    ) -> CalendarEventWriteResponse | ErrorResponse:
+        """Change fields of one family calendar event, or of one series occurrence.
+
+        If writes are disabled, returns an error response with zero upstream calls.
+        """
+        if (refusal := self._write_refusal()) is not None:
+            return refusal
+
+        try:
+            principal, ctx = await self._context_resolver.resolve()
+            timezone = ctx.authenticated_member_timezone
+            try:
+                new_start = _parse_date_or_time(start, timezone) if start else None
+                new_end = _parse_date_or_time(end, timezone) if end else None
+                new_reminders = _parse_reminders(reminders) if reminders is not None else None
+            except ValueError as exc:
+                return ErrorResponse(
+                    error_code="invalid_argument",
+                    error_message=str(exc),
+                    error_recovery=(
+                        "Use 'YYYY-MM-DDTHH:MM' for a timed event, 'YYYY-MM-DD' for an "
+                        "all-day event."
+                    ),
+                )
+
+            service = CalendarWriteService(write_transport(self._session_pool, principal))
+            result = await service.update_event(
+                principal,
+                event_id=event_id,
+                title=title,
+                start=new_start,
+                end=new_end,
+                location=location,
+                description=description,
+                reminders=new_reminders,
+                only_this_occurrence=only_this_occurrence,
+                timezone=timezone,
+                operation_id=idempotency_key or str(uuid.uuid4()),
+                receipt_repository=self._receipt_repository,
+                family_id=ctx.family_context.family_id,
+                calendar_id=ctx.family_context.calendar_id,
+            )
+            return CalendarEventWriteResponse(
+                family_name=ctx.discovered_family.name,
+                outcome=result.outcome.value,
+                event_id=result.event_id,
+            )
+        except FamilyWallError as exc:
+            return ErrorResponse(
+                error_code=exc.info.code,
+                error_message=exc.info.message,
+                error_recovery=exc.info.recovery,
+            )
+
+    async def _delete_calendar_event(
+        self,
+        event_id: str,
+        date: str,
+        only_this_occurrence: bool = False,
+        idempotency_key: str | None = None,
+    ) -> CalendarEventWriteResponse | ErrorResponse:
+        """Delete one family calendar event, or one occurrence of a series.
+
+        If writes are disabled, returns an error response with zero upstream calls.
+        """
+        if (refusal := self._write_refusal()) is not None:
+            return refusal
+
+        try:
+            on_date = _parse_date(date)
+        except ValueError as exc:
+            return ErrorResponse(
+                error_code="invalid_argument",
+                error_message=str(exc),
+                error_recovery="Give the day the event is on as 'YYYY-MM-DD'.",
+            )
+
+        try:
+            principal, ctx = await self._context_resolver.resolve()
+            service = CalendarWriteService(write_transport(self._session_pool, principal))
+            result = await service.delete_event(
+                principal,
+                event_id=event_id,
+                on_date=on_date,
+                only_this_occurrence=only_this_occurrence,
+                timezone=ctx.authenticated_member_timezone,
+                operation_id=idempotency_key or str(uuid.uuid4()),
+                receipt_repository=self._receipt_repository,
+                family_id=ctx.family_context.family_id,
+                calendar_id=ctx.family_context.calendar_id,
+            )
+            return CalendarEventWriteResponse(
+                family_name=ctx.discovered_family.name,
+                outcome=result.outcome.value,
+                event_id=result.event_id,
             )
         except FamilyWallError as exc:
             return ErrorResponse(
@@ -905,18 +1360,6 @@ def _invalid_event(detail: str) -> ErrorResponse:
     )
 
 
-def _event_view(event: CalendarEvent, family: DiscoveredFamily) -> dict[str, object]:
-    """Build one get_week_overview event entry, with assignment shown as names only."""
-    assignment = describe_assignment(event.attendee_ids, event.to_all, family)
-    return {
-        "occurrence_id": event.occurrence_id,
-        "title": event.title,
-        "assigned_to": list(assignment.names),
-        "assigned_to_everyone": assignment.everyone,
-        "unresolved_members": assignment.unresolved,
-    }
-
-
 def _list_item_view(item: ListItem, family: DiscoveredFamily) -> ListItemResponse:
     """Build one get_list_items response item, with assignment shown as names only."""
     assignment = describe_assignment(item.assignee_ids, item.to_all, family)
@@ -928,4 +1371,130 @@ def _list_item_view(item: ListItem, family: DiscoveredFamily) -> ListItemRespons
         assigned_to=assignment.names,
         assigned_to_everyone=assignment.everyone,
         unresolved_members=assignment.unresolved,
+    )
+
+
+def _writes_disabled() -> ErrorResponse:
+    return ErrorResponse(
+        error_code="writes_disabled",
+        error_message="Write operations are disabled.",
+        error_recovery="Set FAMILYWALL_ENABLE_WRITES=true to enable writes.",
+    )
+
+
+def _parse_date(value: str) -> date:
+    """Parse a bare 'YYYY-MM-DD' date."""
+    if "T" in value:
+        raise ValueError(f"Expected a date without a time, got {value!r}.")
+    try:
+        return date.fromisoformat(value)
+    except ValueError as exc:
+        raise ValueError(f"Expected a 'YYYY-MM-DD' date, got {value!r}.") from exc
+
+
+def _parse_local_datetime(value: str, timezone: str) -> datetime:
+    """Parse 'YYYY-MM-DDTHH:MM[:SS]'; a value without an offset is local time."""
+    if "T" not in value:
+        raise ValueError(f"Expected a date and time, got {value!r}.")
+    try:
+        parsed = datetime.fromisoformat(value)
+    except ValueError as exc:
+        raise ValueError(f"Expected 'YYYY-MM-DDTHH:MM', got {value!r}.") from exc
+    return parsed if parsed.tzinfo else parsed.replace(tzinfo=ZoneInfo(timezone))
+
+
+_REMINDER_UNITS = {
+    "minute": "MINUTE",
+    "minutes": "MINUTE",
+    "min": "MINUTE",
+    "m": "MINUTE",
+    "hour": "HOUR",
+    "hours": "HOUR",
+    "h": "HOUR",
+    "day": "DAY",
+    "days": "DAY",
+    "d": "DAY",
+}
+_REMINDER = re.compile(r"^\s*(\d+)\s*([a-z]+)\s*$", re.IGNORECASE)
+
+
+def _parse_reminders(values: list[str]) -> tuple[Reminder, ...]:
+    """Parse reminders like '30 minutes', '2 h' or '1 day'."""
+    parsed: list[Reminder] = []
+    for value in values:
+        match = _REMINDER.match(value)
+        unit = _REMINDER_UNITS.get(match.group(2).lower()) if match else None
+        if match is None or unit is None:
+            raise ValueError(
+                f"Expected a reminder like '30 minutes', '2 hours' or '1 day', got {value!r}."
+            )
+        parsed.append(Reminder(unit=unit, value=int(match.group(1))))  # type: ignore[arg-type]
+    return tuple(parsed)
+
+
+def _parse_date_or_time(value: str, timezone: str) -> date | datetime:
+    """A bare date for all-day events, or a local date and time for timed ones."""
+    return _parse_local_datetime(value, timezone) if "T" in value else _parse_date(value)
+
+
+def _parse_event_times(
+    start: str,
+    end: str | None,
+    all_day: bool,
+    timezone: str,
+) -> tuple[datetime | date, datetime | date]:
+    """Turn tool arguments into the service's typed start and end."""
+    if all_day:
+        start_date = _parse_date(start)
+        return start_date, _parse_date(end) if end else start_date
+    start_at = _parse_local_datetime(start, timezone)
+    end_at = _parse_local_datetime(end, timezone) if end else start_at + timedelta(hours=1)
+    return start_at, end_at
+
+
+def _invalid_range(message: str) -> ErrorResponse:
+    return ErrorResponse(
+        error_code="invalid_argument",
+        error_message=message,
+        error_recovery="Give dates as 'YYYY-MM-DD', at most 62 days apart.",
+    )
+
+
+def _event_view(event: CalendarEvent, timezone: str, family: DiscoveredFamily) -> dict[str, object]:
+    """Render one event in the member's local time, with assignment as names only."""
+    if isinstance(event.span, TimedSpan):
+        zone = ZoneInfo(timezone)
+        start = event.span.start.astimezone(zone).isoformat()
+        end = event.span.end.astimezone(zone).isoformat()
+        all_day = False
+    else:
+        start = event.span.start_date.isoformat()
+        end = event.span.end_date.isoformat()
+        all_day = True
+    assignment = describe_assignment(event.attendee_ids, event.to_all, family)
+    return {
+        "occurrence_id": event.occurrence_id,
+        "title": event.title,
+        "all_day": all_day,
+        "start": start,
+        "end": end,
+        "location": event.location or None,
+        "description": event.description or None,
+        "recurring": event.is_recurring or event.is_series_exception,
+        "reminders": [r.label() for r in typed_reminders(event.reminders)],
+        "assigned_to": list(assignment.names),
+        "assigned_to_everyone": assignment.everyone,
+        "unresolved_members": assignment.unresolved,
+    }
+
+
+def _day_views(
+    overview: WeekOverview, timezone: str, family: DiscoveredFamily
+) -> tuple[object, ...]:
+    return tuple(
+        {
+            "day": str(day_agenda.day),
+            "events": [_event_view(evt, timezone, family) for evt in day_agenda.events],
+        }
+        for day_agenda in overview.days
     )

@@ -925,3 +925,84 @@ class TestFamilyWallSessionRepr:
 
             assert "abcdabcdabcdabcdabcdabcdabcdabcd" not in error_dict.get("message", "")
             assert "abcdabcdabcdabcdabcdabcdabcdabcd" not in error_str
+
+
+def _fw_login_body() -> dict:
+    return {"a00": {"r": {"r": {"accountId": "user-123", "tokenCsrf": "abcd" * 8}}, "cn": "log2in"}}
+
+
+@pytest.mark.asyncio
+class TestSharedClientCookies:
+    """The hosted server shares one httpx client between all FamilyWall sessions.
+
+    httpx stores every Set-Cookie in that client's jar and attaches it to later
+    requests. Live (2026-10-10), a re-login after the pool dropped an idle
+    session carried the old JSESSIONID, FamilyWall reused that session and set
+    no new cookie, and every login then failed as authentication_failed.
+    """
+
+    async def test_a_second_login_on_the_same_client_sends_no_old_cookie(
+        self, base_url: str, http_client: httpx.AsyncClient
+    ) -> None:
+        sessions = iter(["first-session", "second-session"])
+
+        def callback(request: httpx.Request) -> httpx.Response:
+            return make_response_with_cookies(
+                request, _fw_login_body(), {"JSESSIONID": next(sessions)}
+            )
+
+        with respx.mock:
+            route = respx.post(f"{base_url}/api/log2in").mock(side_effect=callback)
+            await FamilyWallSession(base_url, http_client).login("a@example.com", "pw")
+            second = FamilyWallSession(base_url, http_client)
+            await second.login("a@example.com", "pw")
+
+        assert "cookie" not in route.calls.last.request.headers
+        assert second._jsessionid == "second-session"
+
+    async def test_a_call_sends_only_its_own_session_cookie(
+        self, base_url: str, http_client: httpx.AsyncClient
+    ) -> None:
+        http_client.cookies.set("JSESSIONID", "someone-elses-session", domain="api.familywall.com")
+        session = FamilyWallSession(base_url, http_client)
+        session._jsessionid = "my-session"
+        session._token_csrf = "token"
+
+        with respx.mock:
+            route = respx.post(f"{base_url}/api/taskgettasklists").mock(
+                return_value=httpx.Response(
+                    200, text=json.dumps({"a00": {"r": {"r": []}, "cn": "taskgettasklists"}})
+                )
+            )
+            await session.call("taskgettasklists", {})
+
+        assert route.calls.last.request.headers["cookie"] == "JSESSIONID=my-session"
+
+    async def test_load_balancer_cookies_stay_with_their_session(
+        self, base_url: str, http_client: httpx.AsyncClient
+    ) -> None:
+        """AWSALB pins a session to its backend; without it FamilyWall answered
+        'session expired' (live, 2026-10-10). It belongs to the session, and the
+        balancer's refreshed value is used from then on."""
+
+        def login(request: httpx.Request) -> httpx.Response:
+            return make_response_with_cookies(
+                request, _fw_login_body(), {"JSESSIONID": "sess", "AWSALB": "lb-1"}
+            )
+
+        def call(request: httpx.Request) -> httpx.Response:
+            return make_response_with_cookies(
+                request, {"a00": {"r": {"r": []}, "cn": "taskgettasklists"}}, {"AWSALB": "lb-2"}
+            )
+
+        with respx.mock:
+            respx.post(f"{base_url}/api/log2in").mock(side_effect=login)
+            route = respx.post(f"{base_url}/api/taskgettasklists").mock(side_effect=call)
+            session = FamilyWallSession(base_url, http_client)
+            await session.login("a@example.com", "pw")
+            await session.call("taskgettasklists", {})
+            await session.call("taskgettasklists", {})
+
+        first, second = (c.request.headers["cookie"] for c in route.calls)
+        assert first == "JSESSIONID=sess; AWSALB=lb-1"
+        assert second == "JSESSIONID=sess; AWSALB=lb-2"

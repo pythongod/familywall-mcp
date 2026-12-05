@@ -49,20 +49,28 @@ a migrated database.
 
 ## What it does
 
-Ten MCP tools are exposed today:
+Eighteen MCP tools are exposed today:
 
 | Tool | Type | Description |
 | --- | --- | --- |
 | `get_connection_status` | read | Connection state, family name, member count, resolved timezone, whether writes are enabled |
 | `list_shopping_lists` | read | Every shopping/todo list accessible to the authenticated member |
 | `get_list_items` | read | Items in a specific list, with checked state and who it's assigned to |
-| `get_week_overview` | read | A timezone-aware week of calendar events (Monday- or Sunday-start), with recurrence already expanded, and who each event is assigned to |
+| `get_week_overview` | read | A timezone-aware week of calendar events (Monday- or Sunday-start), with recurrence already expanded, local times, location, description, reminders and who each event is assigned to |
+| `get_calendar_events` | read | Events for one day or an inclusive range of up to 62 days, grouped by local day, with the same details |
 | `list_family_members` | read | The family's members by display name and first name, and which one is you (never account IDs) |
 | `add_list_item` | write | Add an item to a list, assigned to everyone or to named members in the same call, with an idempotency key so retries don't create duplicates |
 | `set_list_item_checked` | write | Mark a list item checked or unchecked (explicit target state, not a toggle) |
 | `set_list_item_assignees` | write | Change only who an existing list item is assigned to; nothing else about the item changes |
-| `create_calendar_event` | write | Add a timed, one-off event to the family calendar, assigned to everyone or to named members, and confirm it by reading it back |
+| `update_list_item` | write | Change a list item's text; its checked state, list, category and due date are kept |
+| `delete_list_item` | write | Delete one list item; requires its current text as confirmation, because there is no undo |
+| `delete_list` | write | Delete a whole list and its items; requires its current name as confirmation; built-in lists are refused |
+| `create_list` | write | Create a new, empty to-do or shopping list |
+| `move_list_item` | write | Move a list item to another list; everything else about it is kept |
+| `create_calendar_event` | write | Add a timed or all-day, one-off event to the family calendar, assigned to everyone or to named members, with the member's own default reminder unless reminders are given, and confirm it by reading it back |
 | `set_calendar_event_attendees` | write | Change only who an existing, ordinary, one-off, timed family-calendar event is assigned to, and confirm nothing else about it changed |
+| `update_calendar_event` | write | Change the title, time, location, description or reminders of an event, or of just one occurrence of a series; only the given fields change |
+| `delete_calendar_event` | write | Delete an event, or just one occurrence of a series; a whole series is never deleted |
 
 A few things worth knowing about how these behave:
 
@@ -90,19 +98,24 @@ A few things worth knowing about how these behave:
   carries no list ID, so this server enforces that check itself), sends one
   partial update, and confirms by reading the item back: any field other than
   the assignment that changed is reported as `mismatched`, naming it.
-- **`create_calendar_event` is deliberately narrow.** It creates one timed,
-  non-recurring event. `assigned_to` takes member names exactly as
+- **`create_calendar_event` is deliberately narrow.** It creates one timed or
+  all-day, non-recurring event. `assigned_to` takes member names exactly as
   `list_family_members` shows them; omit it, or pass an empty list, to assign
   everyone in the family — that is the default, a change from earlier
   versions that assigned only the signed-in member. An unknown name triggers
-  one refresh of the cached family list before failing. The event gets
-  FamilyWall's own default 30-minute reminder. Times are local to your
-  FamilyWall timezone unless you pass another `timezone` or an explicit offset;
-  a local time skipped or repeated by a daylight-saving change is refused.
-  All-day and recurring events, and deleting events, are not supported yet.
-  The outcome is `confirmed` only when a readback matches the request exactly
-  (including the attendees and the reminder); `mismatched` means the event
-  exists but differs.
+  one refresh of the cached family list before failing. Without `reminders`
+  the event gets what the FamilyWall apps would give it: the creating member's
+  own default reminder (read from their FamilyWall settings; members of one
+  family can differ, e.g. one day versus 30 minutes) for a timed event, and a
+  reminder at the start of the day for an all-day one. `reminders` takes values
+  like `"30 minutes"`, `"2 hours"` or `"1 day"`; an empty list means none.
+  Times are local to your FamilyWall timezone unless you pass another
+  `timezone` or an explicit offset; a local time skipped or repeated by a
+  daylight-saving change is refused. `end` defaults to one hour after `start`;
+  for an all-day event `start` and `end` are dates and `end` is the inclusive
+  last day. Recurring events are not supported. The outcome is `confirmed`
+  only when a readback matches the request exactly (including the attendees
+  and the reminders); `mismatched` means the event exists but differs.
 - **`set_calendar_event_attendees` changes only who a timed, one-off event is
   assigned to.** `event_id` is the `occurrence_id` `get_week_overview` returns,
   and `date` is that event's local date in your FamilyWall timezone.
@@ -114,7 +127,19 @@ A few things worth knowing about how these behave:
   and is `confirmed` only when a readback shows the new attendees and every
   other field (title, time, zone, location, description, recurrence, calendar,
   reminder) unchanged; `mismatched` means something else also changed.
-- There is no delete or move tool yet, and item `quantity` cannot be read back
+- **`update_calendar_event` and `delete_calendar_event` never touch a whole
+  series.** Before writing, both ask FamilyWall which options it offers for the
+  event. An occurrence of a recurring series is refused unless you pass
+  `only_this_occurrence=true`; then exactly that occurrence is deleted, or
+  changed (it becomes its own event with a new `event_id`, which the tool
+  returns), and the rest of the series stays as it is. Series exceptions are
+  always refused. `update_calendar_event` is partial: fields
+  you leave out (including attendees and, unless given, reminders) are kept;
+  `reminders` replaces the whole list. Deleting needs the event's local day.
+- **List deletes need confirmation.** `delete_list_item` and `delete_list`
+  require the item's current text or the list's current name; a mismatch
+  deletes nothing. FamilyWall has no undo.
+- Item `quantity` cannot be read back
   (FamilyWall's API doesn't return it).
 - **Assignment is shown by name, never by account ID.** `get_week_overview` and
   `get_list_items` report `assigned_to` (names), `assigned_to_everyone`, and an
@@ -362,6 +387,47 @@ login page; sign in with one of the `FAMILYWALL_USER_<N>_MCP_USERNAME` /
 `MCP_PASSWORD` pairs from `.env` and authorize the connector. The assistant
 can now call the FamilyWall tools as that person.
 
+### 7. Optional: agents
+
+Automated clients (agents, bots) usually cannot complete an interactive OAuth
+login. Give each one its own static bearer token instead:
+
+```bash
+familywall-mcp agent-token   # prints token=… and sha256=…
+```
+
+Configure only the digest (`FAMILYWALL_AGENT_<N>_NAME`, `_TOKEN_SHA256`,
+`_SUBJECT`, optional `_WRITES`) and hand the token to the agent, which sends
+it as `Authorization: Bearer <token>` to `https://your-domain.com/mcp`. An
+agent acts as the configured user `SUBJECT`, is **read-only** unless
+`_WRITES=true` (write tools then answer `read_only_token` without contacting
+FamilyWall), never expires, and is revoked by removing its block and
+restarting.
+
+### 8. Optional: iCalendar feed
+
+`GET /calendar.ics?token=<feed token>` returns the family calendar, from 7
+days ago to 54 days ahead, as a read-only `text/calendar` document for
+dashboards and calendar subscriptions. Add `&member=<first name>` for one
+person's events (those they attend by name, plus events for everyone).
+
+Add `&split=1` to give each event exactly one home, for showing each person
+in their own colour: `&member=<name>&split=1` holds only the events assigned
+to that person alone, and `&split=1` without a member holds everything else
+(events for everyone, for several people, or for nobody).
+
+```bash
+familywall-mcp feed-token   # prints token=… and sha256=…
+```
+
+Configure only the digest (`FAMILYWALL_FEED_<N>_NAME`, `_TOKEN_SHA256`,
+`_SUBJECT`); the feed reads that user's calendar. Feed tokens are separate
+from agent tokens: they never authenticate `/mcp`. A missing or wrong token,
+or an unknown member, answers 404. Responses are cached for five minutes; if
+FamilyWall is unreachable, the last good copy is served. The token travels in
+the URL, so keep the route off the public internet (for example, only answer
+`/calendar.ics` on a LAN-only hostname in the reverse proxy).
+
 ## Environment variables
 
 See `.env.example` for the full, commented list. In short:
@@ -379,6 +445,7 @@ See `.env.example` for the full, commented list. In short:
 | `FAMILYWALL_AUTH_SECRET_KEY` | hosted | Random ≥32-character string for signing cookies/CSRF tokens |
 | `FAMILYWALL_ALLOWED_REDIRECT_URI_HOSTS` | hosted | Comma-separated hosts an OAuth client may redirect to (`claude.ai,chatgpt.com`) |
 | `FAMILYWALL_USER_<N>_MCP_USERNAME` / `_MCP_PASSWORD` / `_FW_EMAIL` / `_FW_PASSWORD` | hosted | One block per invited family member (up to 20) |
+| `FAMILYWALL_AGENT_<N>_NAME` / `_TOKEN_SHA256` / `_SUBJECT` / `_WRITES` | hosted | One block per agent token (up to 20); read-only unless `_WRITES=true` |
 
 ## Known limitations
 
