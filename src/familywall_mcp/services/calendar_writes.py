@@ -38,10 +38,12 @@ from familywall_mcp.familywall.calendar import (
     build_event_id_fields,
     build_interval_fields,
     build_update_event_fields,
+    parse_color_list,
     parse_event_options,
     parse_events,
     parse_single_event,
     reminder_fields,
+    resolve_palette_color,
     typed_reminders,
     utc_wall_clock,
 )
@@ -307,6 +309,7 @@ class CalendarWriteService:
         location: str | None,
         description: str | None,
         reminders: tuple[Reminder, ...] | None = None,
+        color: str | None = None,
         timezone: str,
         operation_id: str,
         receipt_repository: ReceiptRepository,
@@ -315,6 +318,12 @@ class CalendarWriteService:
         only_this_occurrence: bool = False,
     ) -> EventWriteResult:
         """Change some fields of one event.
+
+        `color` names an entry of the family's palette (read with colorlist): a
+        custom name, a system name such as ``PEACH``, or its hex code. The hex
+        code is what evtupdate takes; the server files the event under the
+        matching palette entry (live, 2026-12-09). An empty string removes the
+        colour.
 
         A single event is updated with `option=All`. An occurrence of a recurring
         series is refused unless `only_this_occurrence` is set; then it is updated
@@ -347,7 +356,7 @@ class CalendarWriteService:
                 raise _invalid("The event needs a title.")
             if len(title) > MAX_TITLE_LENGTH:
                 raise _invalid(f"The title is longer than {MAX_TITLE_LENGTH} characters.")
-        if all(v is None for v in (title, start, end, location, description, reminders)):
+        if all(v is None for v in (title, start, end, location, description, reminders, color)):
             raise _invalid("Nothing to change.")
         _zone(timezone)
 
@@ -361,6 +370,7 @@ class CalendarWriteService:
                 "location": repr(location),
                 "description": repr(description),
                 "reminders": repr(None if reminders is None else [r.label() for r in reminders]),
+                "color": repr(color),
                 "only_this_occurrence": repr(only_this_occurrence),
             }
         )
@@ -370,12 +380,23 @@ class CalendarWriteService:
         if replayed is not None:
             return replayed
 
+        # Resolved before any write: an unknown colour sends nothing.
+        new_color: str | None = None
+        if color is not None and color.strip():
+            palette = parse_color_list(await self.transport.call("colorlist", {}))
+            try:
+                new_color = resolve_palette_color(palette, color).hex
+            except ValueError as exc:
+                raise _invalid(str(exc)) from exc
+
         current = parse_single_event(
             await self.transport.call("evtget", build_event_id_fields(event_id))
         )
         changes: dict[str, str] = {}
         if title is not None:
             changes["text"] = title
+        if color is not None:
+            changes["color"] = new_color or ""
         if location is not None:
             changes["where"] = location
         if description is not None:
@@ -458,6 +479,7 @@ class CalendarWriteService:
                     reminders is None
                     or _same_reminders(typed_reminders(after.reminders), reminders)
                 )
+                and (color is None or after.color == new_color)
             )
             outcome = WriteOutcome.CONFIRMED if applied else WriteOutcome.UNKNOWN
 

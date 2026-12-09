@@ -451,14 +451,19 @@ class ToolRegistry:
         server.tool(
             name="update_calendar_event",
             description=(
-                "Change the title, time, location, description or reminders of a "
-                "calendar event, by its occurrence_id. Only the given fields change; "
+                "Change the title, time, location, description, reminders or colour "
+                "of a calendar event, by its occurrence_id. Only the given fields change; "
                 "attendees and everything else stay as they are. For a timed event give "
                 "start/end as local 'YYYY-MM-DDTHH:MM'; for an all-day event as "
                 "'YYYY-MM-DD'. A new start without a new end moves the event and keeps "
                 "its length. An empty string clears the location or description. "
                 "reminders replaces all reminders (values like '30 minutes', '1 day'; an "
-                "empty list removes them). An occurrence of a recurring series is "
+                "empty list removes them). color takes an entry of the family's "
+                "FamilyWall palette: a custom name, a built-in colour name such as "
+                "PEACH, FLAMINGO, SAGE, TANGERINE, BASIL, GRAPHITE, LAVENDER, "
+                "BLUEBERRY, PEACOCK, MOCHA, HIBISCUS, PALE_PURPLE or ONYX, or its hex "
+                "code; an unknown name is refused with the available ones listed, and "
+                "an empty string removes the colour. An occurrence of a recurring series is "
                 "refused unless only_this_occurrence=true, which changes just that "
                 "occurrence (it becomes its own event with a new event_id, returned); "
                 "the rest of the series is never changed."
@@ -1218,6 +1223,7 @@ class ToolRegistry:
         location: str | None = None,
         description: str | None = None,
         reminders: list[str] | None = None,
+        color: str | None = None,
         only_this_occurrence: bool = False,
         idempotency_key: str | None = None,
     ) -> CalendarEventWriteResponse | ErrorResponse:
@@ -1255,6 +1261,7 @@ class ToolRegistry:
                 location=location,
                 description=description,
                 reminders=new_reminders,
+                color=color,
                 only_this_occurrence=only_this_occurrence,
                 timezone=timezone,
                 operation_id=idempotency_key or str(uuid.uuid4()),
@@ -1493,6 +1500,7 @@ def _event_view(event: CalendarEvent, timezone: str, family: DiscoveredFamily) -
         "description": event.description or None,
         "recurring": event.is_recurring or event.is_series_exception,
         "reminders": [r.label() for r in typed_reminders(event.reminders)],
+        "color": event.color_name or event.color,
         "assigned_to": list(assignment.names),
         "assigned_to_everyone": assignment.everyone,
         "unresolved_members": assignment.unresolved,
