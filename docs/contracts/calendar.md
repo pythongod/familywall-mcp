@@ -448,6 +448,27 @@ event with only `startDate`/`endDate` stores it as a timed event (live,
 `$empty` appears to be a sentinel for an omitted value; its meaning is
 `source-only`.
 
+### Event colours (live evidence, 2026-12-09)
+
+**Palette.** `colorlist` (no fields beyond `partnerScope`) returns a bare array
+of the family's palette entries: `cc` (hex, e.g. `#FFB07C`), `metaId`
+(`color/<family>_-N`), `sortingIndex`, `rights`, and either `colorSystem` (a
+built-in colour: `FLAMINGO`, `SAGE`, `TANGERINE`, `BASIL`, `GRAPHITE`,
+`LAVENDER`, `BLUEBERRY`, `PEACOCK`, `MOCHA`, `HIBISCUS`, `PALE_PURPLE`, `PEACH`,
+`ONYX` were seen) or `name` plus `accountId` (a custom entry the family named).
+
+**Reads.** A coloured event carries `color` (the hex) and `colorInfo` (the
+whole palette entry). An uncoloured event has neither key.
+
+**Writes.** `evtupdate` with `option=All`, `metaId` and `color=<hex>` patches
+only the colour: the server files the event under the palette entry with that
+hex (`colorInfo` read back with the matching `colorSystem` and `metaId`); text,
+instants, `allDay`, `toAll`, `reminderList` and `description` were unchanged.
+The hex is matched case-insensitively. `color=""` removes the colour (neither
+key reads back). `update_calendar_event` only ever sends a hex taken from
+`colorlist`, so a colour outside the palette is never written; what the server
+does with such a hex was not probed.
+
 ## Test cases the port must satisfy
 
 Case 12 is now representable and cases 5 and 6 have a settled encoding.

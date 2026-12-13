@@ -587,17 +587,28 @@ def build_mark_item_fields(item_id: str, completed: bool) -> dict[str, str]:
     }
 
 
-def build_update_item_fields(item_id: str, text: str) -> dict[str, str]:
-    """Build taskupdate2 fields that change only an item's text.
+def build_update_item_fields(
+    item_id: str, text: str | None = None, description: str | None = None
+) -> dict[str, str]:
+    """Build taskupdate2 fields that change only an item's text and/or description.
 
     taskupdate2 is partial: live evidence (2026-09-29) showed a text-only update
     leaving the item's completion, description, due date and list untouched.
+    ``description`` is the field name items carry when read; an empty string
+    clears it, as for calendar events. A ``None`` argument is left out.
 
     Raises:
-        ValueError: If the id is not an item identifier.
+        ValueError: If the id is not an item identifier, or both are ``None``.
     """
     _require_prefix(item_id, "task/")
-    return {"partnerScope": "Family", "taskId": item_id, "text": text}
+    if text is None and description is None:
+        raise ValueError("nothing to change")
+    fields = {"partnerScope": "Family", "taskId": item_id}
+    if text is not None:
+        fields["text"] = text
+    if description is not None:
+        fields["description"] = description
+    return fields
 
 
 def build_delete_item_fields(item_id: str) -> dict[str, str]:

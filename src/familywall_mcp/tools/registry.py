@@ -360,8 +360,9 @@ class ToolRegistry:
         server.tool(
             name="update_list_item",
             description=(
-                "Change the text of a list item by its item_id. Its checked state, "
-                "list, category, due date and everything else stay as they are."
+                "Change the text and/or description of a list item by its item_id; "
+                "give at least one. An empty description clears it. Its checked "
+                "state, list, category, due date and everything else stay as they are."
             ),
             annotations=ToolAnnotations(read_only_hint=False, destructive_hint=False),
         )(self._update_list_item)
@@ -450,14 +451,19 @@ class ToolRegistry:
         server.tool(
             name="update_calendar_event",
             description=(
-                "Change the title, time, location, description or reminders of a "
-                "calendar event, by its occurrence_id. Only the given fields change; "
+                "Change the title, time, location, description, reminders or colour "
+                "of a calendar event, by its occurrence_id. Only the given fields change; "
                 "attendees and everything else stay as they are. For a timed event give "
                 "start/end as local 'YYYY-MM-DDTHH:MM'; for an all-day event as "
                 "'YYYY-MM-DD'. A new start without a new end moves the event and keeps "
                 "its length. An empty string clears the location or description. "
                 "reminders replaces all reminders (values like '30 minutes', '1 day'; an "
-                "empty list removes them). An occurrence of a recurring series is "
+                "empty list removes them). color takes an entry of the family's "
+                "FamilyWall palette: a custom name, a built-in colour name such as "
+                "PEACH, FLAMINGO, SAGE, TANGERINE, BASIL, GRAPHITE, LAVENDER, "
+                "BLUEBERRY, PEACOCK, MOCHA, HIBISCUS, PALE_PURPLE or ONYX, or its hex "
+                "code; an unknown name is refused with the available ones listed, and "
+                "an empty string removes the colour. An occurrence of a recurring series is "
                 "refused unless only_this_occurrence=true, which changes just that "
                 "occurrence (it becomes its own event with a new event_id, returned); "
                 "the rest of the series is never changed."
@@ -872,15 +878,25 @@ class ToolRegistry:
     async def _update_list_item(
         self,
         item_id: str,
-        text: str,
+        text: str | None = None,
+        description: str | None = None,
         idempotency_key: str | None = None,
     ) -> ListWriteResponse | ErrorResponse:
-        """Change a list item's text. Zero upstream calls when writes are disabled."""
+        """Change a list item's text and/or description.
+
+        Zero upstream calls when writes are disabled.
+        """
         if (refusal := self._write_refusal()) is not None:
             return refusal
         return await self._list_edit(
-            lambda service, principal, op_id, family_id: service.update_item_text(
-                principal, item_id, text, op_id, self._receipt_repository, family_id
+            lambda service, principal, op_id, family_id: service.update_item(
+                principal,
+                item_id,
+                text,
+                description,
+                op_id,
+                self._receipt_repository,
+                family_id,
             ),
             idempotency_key,
         )
@@ -1207,6 +1223,7 @@ class ToolRegistry:
         location: str | None = None,
         description: str | None = None,
         reminders: list[str] | None = None,
+        color: str | None = None,
         only_this_occurrence: bool = False,
         idempotency_key: str | None = None,
     ) -> CalendarEventWriteResponse | ErrorResponse:
@@ -1244,6 +1261,7 @@ class ToolRegistry:
                 location=location,
                 description=description,
                 reminders=new_reminders,
+                color=color,
                 only_this_occurrence=only_this_occurrence,
                 timezone=timezone,
                 operation_id=idempotency_key or str(uuid.uuid4()),
@@ -1482,6 +1500,7 @@ def _event_view(event: CalendarEvent, timezone: str, family: DiscoveredFamily) -
         "description": event.description or None,
         "recurring": event.is_recurring or event.is_series_exception,
         "reminders": [r.label() for r in typed_reminders(event.reminders)],
+        "color": event.color_name or event.color,
         "assigned_to": list(assignment.names),
         "assigned_to_everyone": assignment.everyone,
         "unresolved_members": assignment.unresolved,

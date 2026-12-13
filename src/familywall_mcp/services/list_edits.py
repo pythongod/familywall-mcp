@@ -42,6 +42,7 @@ from familywall_mcp.models import DomainModel, OperationReceipt, Principal, Rece
 from familywall_mcp.services.lists import ListService, ListTransport, WriteOutcome
 
 MAX_ITEM_TEXT_LENGTH = 500
+MAX_ITEM_DESCRIPTION_LENGTH = 4000
 MAX_LIST_NAME_LENGTH = 200
 RECEIPT_TTL = timedelta(hours=24)
 
@@ -78,21 +79,24 @@ class ListEditService:
         self.transport = transport
         self._lists = ListService(transport)
 
-    async def update_item_text(
+    async def update_item(
         self,
         principal: Principal,
         item_id: str,
-        text: str,
+        text: str | None,
+        description: str | None,
         operation_id: str,
         receipt_repository: ReceiptRepository,
         family_id: str,
     ) -> ListWriteResult:
-        """Change an item's text, leaving everything else about it as it was.
+        """Change an item's text and/or description, leaving everything else as it was.
+
+        A ``None`` argument is left unchanged; an empty description clears it.
 
         Returns:
-            CONFIRMED when a re-read shows the new text, UNKNOWN when it does not
-            or the request's effect is unknowable, ACKNOWLEDGED when the re-read
-            failed.
+            CONFIRMED when a re-read shows every requested change, UNKNOWN when it
+            does not or the request's effect is unknowable, ACKNOWLEDGED when the
+            re-read failed.
 
         Raises:
             FamilyWallError: `invalid_item` (no request sent) or
@@ -101,13 +105,22 @@ class ListEditService:
                 list (no write sent).
         """
         _require_operation_id(operation_id)
-        text = text.strip()
-        if not text:
-            raise _invalid("The item needs text.")
-        if len(text) > MAX_ITEM_TEXT_LENGTH:
-            raise _invalid(f"The text is longer than {MAX_ITEM_TEXT_LENGTH} characters.")
+        if text is None and description is None:
+            raise _invalid("Give a new text, a new description, or both.")
+        if text is not None:
+            text = text.strip()
+            if not text:
+                raise _invalid("The item needs text.")
+            if len(text) > MAX_ITEM_TEXT_LENGTH:
+                raise _invalid(f"The text is longer than {MAX_ITEM_TEXT_LENGTH} characters.")
+        if description is not None:
+            description = description.strip()
+            if len(description) > MAX_ITEM_DESCRIPTION_LENGTH:
+                raise _invalid(
+                    f"The description is longer than {MAX_ITEM_DESCRIPTION_LENGTH} characters."
+                )
         try:
-            fields = build_update_item_fields(item_id, text)
+            fields = build_update_item_fields(item_id, text, description)
         except ValueError as exc:
             raise _invalid("That is not a list item identifier.") from exc
 
@@ -149,7 +162,12 @@ class ListEditService:
         except FamilyWallError:
             outcome = WriteOutcome.ACKNOWLEDGED
         else:
-            shown = any(item.item_id == item_id and item.text == text for item in items)
+            shown = any(
+                item.item_id == item_id
+                and (text is None or item.text == text)
+                and (description is None or (item.description or "") == description)
+                for item in items
+            )
             outcome = WriteOutcome.CONFIRMED if shown else WriteOutcome.UNKNOWN
         return await _finish(
             "list.update_item",

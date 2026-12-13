@@ -12,6 +12,7 @@ Key design principles:
 
 from __future__ import annotations
 
+import re
 from collections.abc import Sequence
 from datetime import UTC, date, datetime
 from typing import Any, Literal
@@ -149,6 +150,14 @@ class CalendarEvent(DomainModel):
     """Reminders from ``reminderList``, verbatim. ``None`` when the field is absent
     or malformed (a malformed value never skips the event: reminders are not
     needed for reads); ``()`` when the field is present but empty."""
+
+    color: str | None = None
+    """The event's colour as an upper-case hex code (from ``color``); ``None``
+    when the event has no colour. A malformed value reads as ``None``."""
+
+    color_name: str | None = None
+    """The palette entry's name (from ``colorInfo``): a custom name such as
+    "Holidays" or a system colour such as "PEACH". ``None`` when absent."""
 
 
 class ParsedEvents(DomainModel):
@@ -310,6 +319,9 @@ def _parse_single_event(obj: Any) -> CalendarEvent:
     # editable above, which are load-bearing for assignment).
     reminders = _parse_reminders(obj.get("reminderList"))
 
+    # Colour: never load-bearing, so a malformed value reads as no colour.
+    color, color_name = _parse_event_color(obj.get("color"), obj.get("colorInfo"))
+
     # Parse the time span
     try:
         span = _parse_span(raw_start, raw_end, all_day)
@@ -336,7 +348,104 @@ def _parse_single_event(obj: Any) -> CalendarEvent:
         to_all=to_all,
         editable=editable,
         reminders=reminders,
+        color=color,
+        color_name=color_name,
     )
+
+
+def _parse_event_color(color_raw: Any, info_raw: Any) -> tuple[str | None, str | None]:
+    """Read an event's colour hex and palette name, tolerating any malformed shape."""
+    color = color_raw.strip().upper() if isinstance(color_raw, str) and color_raw.strip() else None
+    name: str | None = None
+    if color is not None and isinstance(info_raw, dict):
+        for key in ("name", "colorSystem"):
+            value = info_raw.get(key)
+            if isinstance(value, str) and value.strip():
+                name = value.strip()
+                break
+    return color, name
+
+
+class PaletteColor(DomainModel):
+    """One entry of the family's colour palette (from ``colorlist``)."""
+
+    hex: str
+    """Upper-case hex code, e.g. ``#FFB07C``; what ``evtupdate`` takes as ``color``."""
+
+    system_name: str | None
+    """FamilyWall's built-in colour name, e.g. ``PEACH``; ``None`` for a custom entry."""
+
+    name: str | None
+    """The family's own name for a custom entry, e.g. "Holidays"; ``None`` otherwise."""
+
+    def label(self) -> str:
+        """The name a caller uses for this colour."""
+        return self.name or self.system_name or self.hex
+
+
+def parse_color_list(payload: object) -> tuple[PaletteColor, ...]:
+    """Parse a ``colorlist`` response: a bare array of palette entries.
+
+    Entries without a usable hex code are skipped. Live shape (2026-12-09): each
+    entry has ``cc`` (hex), ``metaId`` (``color/<family>_-N``), ``sortingIndex``,
+    ``rights``, and either ``colorSystem`` (a built-in colour) or ``name`` (a
+    custom one).
+
+    Raises:
+        MalformedPayloadError: If the payload is not a list.
+    """
+    if not isinstance(payload, list):
+        raise MalformedPayloadError()
+    colors: list[PaletteColor] = []
+    for entry in payload:
+        if not isinstance(entry, dict):
+            continue
+        hex_raw = entry.get("cc")
+        if not isinstance(hex_raw, str) or not _HEX_COLOR.fullmatch(hex_raw.strip()):
+            continue
+        system = entry.get("colorSystem")
+        name = entry.get("name")
+        colors.append(
+            PaletteColor(
+                hex=hex_raw.strip().upper(),
+                system_name=system.strip() if isinstance(system, str) and system.strip() else None,
+                name=name.strip() if isinstance(name, str) and name.strip() else None,
+            )
+        )
+    return tuple(colors)
+
+
+_HEX_COLOR = re.compile(r"#[0-9A-Fa-f]{6}")
+
+
+def resolve_palette_color(palette: Sequence[PaletteColor], wanted: str) -> PaletteColor:
+    """Find the palette entry a caller named, ignoring case and ``_``/space.
+
+    ``wanted`` matches a custom name, a system name (``PEACH``, ``pale purple``)
+    or a hex code. Only entries of the family's own palette are ever sent, so a
+    colour the apps cannot show is never written.
+
+    Raises:
+        ValueError: If no entry, or more than one, matches.
+    """
+    key = _color_key(wanted)
+    matches = [
+        color
+        for color in palette
+        if key
+        in {_color_key(v) for v in (color.hex, color.name, color.system_name) if v is not None}
+    ]
+    unique = {color.hex: color for color in matches}
+    if len(unique) == 1:
+        return next(iter(unique.values()))
+    names = ", ".join(color.label() for color in palette)
+    if not unique:
+        raise ValueError(f"No colour named {wanted!r}. Available: {names}.")
+    raise ValueError(f"More than one colour matches {wanted!r}. Available: {names}.")
+
+
+def _color_key(value: str) -> str:
+    return value.strip().casefold().replace("_", " ")
 
 
 def _parse_reminders(reminder_list_raw: Any) -> tuple[EventReminder, ...] | None:

@@ -1323,6 +1323,7 @@ def test_event_view_timed_event_in_local_time() -> None:
         "description": None,
         "recurring": False,
         "reminders": [],
+        "color": None,
         "assigned_to": [],
         "assigned_to_everyone": None,
         "unresolved_members": 0,
