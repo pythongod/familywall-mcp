@@ -16,6 +16,7 @@ def _hosted_config() -> AppConfig:
             "FAMILYWALL_MODE": "hosted",
             "FAMILYWALL_PUBLIC_URL": "https://mcp.example.invalid",
             "FAMILYWALL_AUTH_SECRET_KEY": "x" * 32,
+            "FAMILYWALL_ALLOWED_REDIRECT_URI_HOSTS": "client.example",
             "FAMILYWALL_USER_1_MCP_USERNAME": "alice",
             "FAMILYWALL_USER_1_MCP_PASSWORD": "alice-mcp-pass",
             "FAMILYWALL_USER_1_FW_EMAIL": "alice@example.com",

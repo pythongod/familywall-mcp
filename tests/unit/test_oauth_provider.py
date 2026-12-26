@@ -149,6 +149,19 @@ class TestRegisterClient:
             await provider.register_client(client_info)
         assert await provider.get_client("client-evil") is None
 
+    @pytest.mark.asyncio
+    async def test_register_client_rejects_http_non_loopback(
+        self, provider: FamilyWallAuthProvider
+    ) -> None:
+        client_info = OAuthClientInformationFull(
+            client_id="client-http",
+            client_name="HTTP Client",
+            redirect_uris=[AnyUrl("http://client.example/callback")],
+        )
+        with pytest.raises(RegistrationError):
+            await provider.register_client(client_info)
+        assert await provider.get_client("client-http") is None
+
 
 class TestAuthorize:
     @pytest.mark.asyncio
@@ -192,6 +205,85 @@ class TestLoginFlow:
         access = await provider.load_access_token(token.access_token)
         assert access is not None
         assert access.subject == "alice"
+
+    @pytest.mark.asyncio
+    async def test_rate_limit_uses_rightmost_forwarded_for_hop(
+        self, provider: FamilyWallAuthProvider
+    ) -> None:
+        registered = await _register(provider)
+        params = AuthorizationParams(
+            state="client-state-xyz",
+            scopes=["familywall"],
+            code_challenge="challenge123",
+            redirect_uri=AnyUrl(REDIRECT_URI),
+            redirect_uri_provided_explicitly=True,
+        )
+        login_url = await provider.authorize(registered, params)
+        login_state = parse_qs(urlparse(login_url).query)["state"][0]
+
+        app = _login_app(provider)
+        async with httpx.AsyncClient(
+            transport=httpx.ASGITransport(app=app), base_url="https://testserver"
+        ) as http:
+            login_page = await http.get(f"/login?state={login_state}")
+            csrf_token = _extract_csrf_token(login_page.text)
+
+            for _ in range(LOGIN_MAX_ATTEMPTS):
+                result = await http.post(
+                    "/login/callback",
+                    headers={"X-Forwarded-For": "1.1.1.1, 203.0.113.10"},
+                    data={
+                        "username": "alice",
+                        "password": "wrong-password",
+                        "state": login_state,
+                        "csrf_token": csrf_token,
+                    },
+                )
+                assert result.status_code == 401
+
+            # Spoofing a fresh leftmost hop must not reset the throttle keyed on
+            # the rightmost (proxy-appended) client address.
+            locked = await http.post(
+                "/login/callback",
+                headers={"X-Forwarded-For": "9.9.9.9, 203.0.113.10"},
+                data={
+                    "username": "alice",
+                    "password": "alice-mcp-pass",
+                    "state": login_state,
+                    "csrf_token": csrf_token,
+                },
+            )
+            assert locked.status_code == 429
+
+    @pytest.mark.asyncio
+    async def test_unknown_user_still_returns_401(self, provider: FamilyWallAuthProvider) -> None:
+        registered = await _register(provider)
+        params = AuthorizationParams(
+            state="client-state-xyz",
+            scopes=["familywall"],
+            code_challenge="challenge123",
+            redirect_uri=AnyUrl(REDIRECT_URI),
+            redirect_uri_provided_explicitly=True,
+        )
+        login_url = await provider.authorize(registered, params)
+        login_state = parse_qs(urlparse(login_url).query)["state"][0]
+
+        app = _login_app(provider)
+        async with httpx.AsyncClient(
+            transport=httpx.ASGITransport(app=app), base_url="https://testserver"
+        ) as http:
+            login_page = await http.get(f"/login?state={login_state}")
+            csrf_token = _extract_csrf_token(login_page.text)
+            result = await http.post(
+                "/login/callback",
+                data={
+                    "username": "nobody",
+                    "password": "x",
+                    "state": login_state,
+                    "csrf_token": csrf_token,
+                },
+            )
+            assert result.status_code == 401
 
     @pytest.mark.asyncio
     async def test_wrong_password_returns_401(self, provider: FamilyWallAuthProvider) -> None:
@@ -361,6 +453,61 @@ class TestRefreshTokenRotation:
         assert old_access is not None
         new_access = await provider.load_access_token(rotated.access_token)
         assert new_access is not None
+
+    @pytest.mark.asyncio
+    async def test_refresh_preserves_resource_for_bearer_auth(
+        self, provider: FamilyWallAuthProvider
+    ) -> None:
+        registered = await _register(provider)
+        token = await _full_login(provider, registered, "alice", "alice-mcp-pass")
+        assert token.refresh_token is not None
+
+        initial = await provider.load_access_token(token.access_token)
+        assert initial is not None
+        assert initial.resource == "https://mcp.example.invalid/mcp"
+
+        refresh = await provider.load_refresh_token(registered, token.refresh_token)
+        assert refresh is not None
+        assert refresh.resource == "https://mcp.example.invalid/mcp"
+
+        rotated = await provider.exchange_refresh_token(registered, refresh, scopes=["familywall"])
+        new_access = await provider.load_access_token(rotated.access_token)
+        assert new_access is not None
+        assert new_access.resource == "https://mcp.example.invalid/mcp"
+
+        assert rotated.refresh_token is not None
+        new_refresh = await provider.load_refresh_token(registered, rotated.refresh_token)
+        assert new_refresh is not None
+        assert new_refresh.resource == "https://mcp.example.invalid/mcp"
+
+    @pytest.mark.asyncio
+    async def test_concurrent_refresh_only_one_exchange_succeeds(
+        self, provider: FamilyWallAuthProvider
+    ) -> None:
+        import asyncio
+
+        registered = await _register(provider)
+        token = await _full_login(provider, registered, "alice", "alice-mcp-pass")
+        assert token.refresh_token is not None
+
+        refresh = await provider.load_refresh_token(registered, token.refresh_token)
+        assert refresh is not None
+
+        async def _exchange() -> OAuthToken | BaseException:
+            try:
+                return await provider.exchange_refresh_token(
+                    registered, refresh, scopes=["familywall"]
+                )
+            except BaseException as exc:
+                return exc
+
+        first, second = await asyncio.gather(_exchange(), _exchange())
+        successes = [result for result in (first, second) if isinstance(result, OAuthToken)]
+        failures = [result for result in (first, second) if isinstance(result, TokenError)]
+        assert len(successes) == 1
+        assert len(failures) == 1
+        winner = successes[0]
+        assert await provider.load_access_token(winner.access_token) is not None
 
     @pytest.mark.asyncio
     async def test_refresh_token_reuse_revokes_every_token_for_the_subject(

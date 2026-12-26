@@ -87,6 +87,15 @@ class TestPendingAuthorizations:
         await store.delete_pending_authorization("login-state-1")
         assert await store.get_pending_authorization("login-state-1") is None
 
+    async def test_take_pending_authorization_is_single_use(self, store: OAuthSqliteStore) -> None:
+        data = self._pending_data()
+        await store.put_pending_authorization("login-state-1", data)
+        taken = await store.take_pending_authorization("login-state-1")
+        assert taken is not None
+        assert taken["client_id"] == "client-1"
+        assert await store.take_pending_authorization("login-state-1") is None
+        assert await store.get_pending_authorization("login-state-1") is None
+
 
 class TestAuthorizationCodes:
     def _code_data(self, **overrides: object) -> dict[str, object]:
@@ -188,6 +197,22 @@ class TestRefreshTokens:
         retrieved = await store.get_refresh_token("refresh-1")
         assert retrieved is not None
         assert retrieved["consumed_at"] is not None
+
+    async def test_try_consume_refresh_token_wins_only_once(self, store: OAuthSqliteStore) -> None:
+        resource = "https://mcp.example.invalid/mcp"
+        await store.put_refresh_token("refresh-1", self._token_data(resource=resource))
+        first = await store.try_consume_refresh_token("refresh-1")
+        second = await store.try_consume_refresh_token("refresh-1")
+        assert first is not None
+        assert first["resource"] == resource
+        assert second is None
+
+    async def test_refresh_token_persists_resource(self, store: OAuthSqliteStore) -> None:
+        resource = "https://mcp.example.invalid/mcp"
+        await store.put_refresh_token("refresh-1", self._token_data(resource=resource))
+        retrieved = await store.get_refresh_token("refresh-1")
+        assert retrieved is not None
+        assert retrieved["resource"] == resource
 
     async def test_delete_refresh_token_by_hash_removes_it(self, store: OAuthSqliteStore) -> None:
         from familywall_mcp.auth.storage import hash_token

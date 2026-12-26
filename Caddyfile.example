@@ -8,5 +8,12 @@
 # 3. Run with docker-compose.prod.yml
 
 your-domain.example.com {
-	reverse_proxy familywall-mcp:8000
+	# Overwrite forwarded headers so the app sees the real client IP as the
+	# rightmost X-Forwarded-For hop (login rate limiting trusts that hop when
+	# FAMILYWALL_TRUST_PROXY=true). Do not pass through a client-supplied
+	# X-Forwarded-For unchanged.
+	reverse_proxy familywall-mcp:8000 {
+		header_up X-Forwarded-For {remote_host}
+		header_up X-Real-IP {remote_host}
+	}
 }

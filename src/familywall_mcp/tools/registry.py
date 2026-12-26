@@ -16,7 +16,7 @@ from mcp.types import ToolAnnotations
 from pydantic import ValidationError
 
 from familywall_mcp.auth.provider import READ_ONLY_SCOPE
-from familywall_mcp.config import AppConfig
+from familywall_mcp.config import AppConfig, RuntimeMode
 from familywall_mcp.errors import FamilyWallError
 from familywall_mcp.familywall.calendar import (
     CalendarEvent,
@@ -486,11 +486,19 @@ class ToolRegistry:
         """Why a write must be refused before any upstream call, or None to allow it.
 
         Writes need the server-wide gate, and, in hosted mode, a token without
-        the read-only scope that read-only agent tokens carry.
+        the read-only scope that read-only agent tokens carry. Hosted mode also
+        refuses when no access token is in context: fail closed rather than
+        treating a missing token as a full-privilege caller.
         """
         if not self._config.enable_writes:
             return _writes_disabled()
         token = get_access_token()
+        if self._config.mode is RuntimeMode.HOSTED and token is None:
+            return ErrorResponse(
+                error_code="authentication_required",
+                error_message="Write operations require an authenticated client.",
+                error_recovery="Sign in again and retry the request.",
+            )
         if token is not None and READ_ONLY_SCOPE in token.scopes:
             return ErrorResponse(
                 error_code="read_only_token",
@@ -580,10 +588,12 @@ class ToolRegistry:
     ) -> GetWeekOverviewResponse | ErrorResponse:
         """Get a weekly calendar overview."""
         try:
-            _principal, ctx = await self._context_resolver.resolve()
-            # Parse reference_date or use today
-            ref_date = date.fromisoformat(reference_date) if reference_date else date.today()
+            ref_date = _parse_date(reference_date) if reference_date else date.today()
+        except ValueError as exc:
+            return _invalid_range(str(exc))
 
+        try:
+            _principal, ctx = await self._context_resolver.resolve()
             # Use provided timezone or fall back to authenticated member's timezone
             resolved_timezone = timezone or ctx.authenticated_member_timezone
 

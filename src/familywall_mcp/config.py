@@ -112,6 +112,7 @@ class AppConfig(BaseModel):
     agents: tuple[AgentToken, ...] = ()
     feeds: tuple[FeedToken, ...] = ()
     allowed_redirect_uri_hosts: frozenset[str] = frozenset()
+    trust_proxy: bool = True
 
     @field_validator("public_url")
     @classmethod
@@ -123,10 +124,10 @@ class AppConfig(BaseModel):
             raise ValueError("public_url must be an absolute HTTPS URL")
         return value.rstrip("/")
 
-    @field_validator("enable_writes", mode="before")
+    @field_validator("enable_writes", "trust_proxy", mode="before")
     @classmethod
-    def parse_enable_writes(cls, value: object) -> bool:
-        """Parse enable_writes from string environment variable.
+    def parse_strict_bool(cls, value: object) -> bool:
+        """Parse a strict boolean from a string environment variable.
 
         Only the exact strings 'true' and 'false' (case-insensitive) are valid.
         Anything else — including '1', 'yes', 'TRUE ' (with whitespace), empty
@@ -145,14 +146,14 @@ class AppConfig(BaseModel):
         if isinstance(value, bool):
             return value
         if not isinstance(value, str):
-            raise ValueError(f"enable_writes must be a string or bool, not {type(value).__name__}")
+            raise ValueError(f"value must be a string or bool, not {type(value).__name__}")
         lower = value.lower()
         if lower == "true":
             return True
         if lower == "false":
             return False
         raise ValueError(
-            f"enable_writes must be exactly 'true' or 'false' (case-insensitive); got {value!r}"
+            f"value must be exactly 'true' or 'false' (case-insensitive); got {value!r}"
         )
 
     @model_validator(mode="after")
@@ -189,6 +190,15 @@ class AppConfig(BaseModel):
                         "hosted_users_missing",
                         "Hosted mode requires at least one configured user.",
                         "Set FAMILYWALL_USER_1_MCP_USERNAME and related variables.",
+                    )
+                )
+            if not self.allowed_redirect_uri_hosts:
+                raise ConfigurationError(
+                    ErrorInfo(
+                        "hosted_redirect_hosts_missing",
+                        "Hosted mode requires an allowlist of OAuth redirect hosts.",
+                        "Set FAMILYWALL_ALLOWED_REDIRECT_URI_HOSTS to the hosts "
+                        "clients may redirect to (for example claude.ai,chatgpt.com).",
                     )
                 )
             seen: set[str] = set()
@@ -276,6 +286,7 @@ class AppConfig(BaseModel):
             "agents": _parse_agents(values),
             "feeds": _parse_feeds(values),
             "allowed_redirect_uri_hosts": _parse_allowed_redirect_uri_hosts(values),
+            "trust_proxy": values.get("FAMILYWALL_TRUST_PROXY", "true"),
         }
         try:
             return cls.model_validate(raw)
