@@ -39,6 +39,7 @@ from mcp.server.auth.provider import (
     AccessToken,
     AuthorizationCode,
     AuthorizationParams,
+    AuthorizeError,
     OAuthAuthorizationServerProvider,
     RefreshToken,
     RegistrationError,
@@ -146,25 +147,12 @@ class FamilyWallAuthProvider(
             raise RegistrationError(
                 error="invalid_client_metadata", error_description="client_id is required"
             )
-        allowed_hosts = self._config.allowed_redirect_uri_hosts
         for redirect_uri in client_info.redirect_uris or []:
-            parsed = urlparse(str(redirect_uri))
-            host = parsed.hostname
-            if not self._redirect_uri_scheme_allowed(parsed.scheme, host):
+            reason = self._redirect_uri_rejection_reason(str(redirect_uri))
+            if reason is not None:
                 raise RegistrationError(
                     error="invalid_client_metadata",
-                    error_description=(
-                        "redirect_uri must use https "
-                        "(http is allowed only for localhost / 127.0.0.1)"
-                    ),
-                )
-            if host not in allowed_hosts:
-                raise RegistrationError(
-                    error="invalid_client_metadata",
-                    error_description=(
-                        f"redirect_uri host {host!r} is not in "
-                        "FAMILYWALL_ALLOWED_REDIRECT_URI_HOSTS"
-                    ),
+                    error_description=reason,
                 )
         await self._store.put_client(client_info.client_id, client_info.model_dump(mode="json"))
 
@@ -175,9 +163,44 @@ class FamilyWallAuthProvider(
         # Native / local MCP clients sometimes register loopback http callbacks.
         return scheme == "http" and host in {"localhost", "127.0.0.1", "::1"}
 
+    def _redirect_uri_rejection_reason(self, redirect_uri: str) -> str | None:
+        """Return why ``redirect_uri`` is currently disallowed, or None if it is allowed.
+
+        Applied at registration and again at authorize/login time so a client
+        stored before the allowlist or HTTPS rules tightened cannot complete
+        a flow that the current policy would reject.
+        """
+        parsed = urlparse(redirect_uri)
+        host = parsed.hostname
+        if not self._redirect_uri_scheme_allowed(parsed.scheme, host):
+            return (
+                "redirect_uri must use https (http is allowed only for localhost / 127.0.0.1 / ::1)"
+            )
+        if host not in self._config.allowed_redirect_uri_hosts:
+            return f"redirect_uri host {host!r} is not in FAMILYWALL_ALLOWED_REDIRECT_URI_HOSTS"
+        return None
+
+    def _reject_disallowed_redirect_uris(
+        self, client: OAuthClientInformationFull, requested_redirect_uri: str
+    ) -> None:
+        uris = [requested_redirect_uri]
+        uris.extend(str(uri) for uri in client.redirect_uris or [])
+        seen: set[str] = set()
+        for redirect_uri in uris:
+            if redirect_uri in seen:
+                continue
+            seen.add(redirect_uri)
+            reason = self._redirect_uri_rejection_reason(redirect_uri)
+            if reason is not None:
+                raise AuthorizeError(error="invalid_request", error_description=reason)
+
     async def authorize(
         self, client: OAuthClientInformationFull, params: AuthorizationParams
     ) -> str:
+        # Re-check allowlist and HTTPS rules here: DCR may have stored this
+        # client under an older policy, and the operator may have tightened
+        # FAMILYWALL_ALLOWED_REDIRECT_URI_HOSTS since registration.
+        self._reject_disallowed_redirect_uris(client, str(params.redirect_uri))
         # The pending-authorization key MUST be a value only this server
         # chose, never the client-supplied `params.state` -- otherwise an
         # attacker could pre-seed an entry a victim's flow might inherit.
@@ -412,11 +435,11 @@ class FamilyWallAuthProvider(
     def _client_ip(self, request: Request) -> str:
         """Best-effort source IP for login-attempt throttling.
 
-        When ``trust_proxy`` is enabled (hosted default), trust the *rightmost*
-        X-Forwarded-For hop: a reverse proxy such as Caddy appends the real
-        client address, so the leftmost value is attacker-controlled. Direct
-        exposure without a proxy should set ``FAMILYWALL_TRUST_PROXY=false``
-        so only the socket peer is used.
+        ``trust_proxy`` defaults to false: only the socket peer is used, so a
+        direct client cannot spoof ``X-Forwarded-For`` and reset the login
+        throttle. Enable it only when this process is reachable solely
+        through a trusted reverse proxy that overwrites that header; then
+        trust the *rightmost* hop (the address the proxy observed).
         """
         if self._config.trust_proxy:
             forwarded = request.headers.get("x-forwarded-for")
@@ -532,6 +555,11 @@ class FamilyWallAuthProvider(
         pending = await self._store.take_pending_authorization(state)
         if pending is None:
             raise HTTPException(400, "Invalid or expired state parameter; try connecting again")
+
+        # Policy may have tightened after authorize() stored this pending
+        # login; refuse to mint a code that would redirect off-allowlist.
+        if self._redirect_uri_rejection_reason(pending["redirect_uri"]) is not None:
+            raise HTTPException(400, "Redirect URI is no longer allowed; try connecting again")
 
         new_code = f"fw_{secrets.token_hex(16)}"
         await self._store.put_authorization_code(

@@ -48,6 +48,7 @@ def test_hosted_accepts_valid_dummy_settings() -> None:
     assert config.auth_secret_key is not None
     assert "x" * 32 not in repr(config)
     assert [u.mcp_username for u in config.hosted_users] == ["alice"]
+    assert config.trust_proxy is False
 
 
 def test_hosted_rejects_short_auth_key() -> None:
@@ -153,6 +154,29 @@ def test_allowed_redirect_uri_hosts_parses_comma_separated_and_trims() -> None:
         )
     )
     assert config.allowed_redirect_uri_hosts == frozenset({"host1.example", "host2.example"})
+
+
+def test_trust_proxy_defaults_false_and_parses_true() -> None:
+    default = AppConfig.from_env(
+        _hosted_base_env(
+            FAMILYWALL_USER_1_MCP_USERNAME="alice",
+            FAMILYWALL_USER_1_MCP_PASSWORD="alice-mcp-pass",
+            FAMILYWALL_USER_1_FW_EMAIL="alice@example.com",
+            FAMILYWALL_USER_1_FW_PASSWORD="alice-fw-pass",
+        )
+    )
+    assert default.trust_proxy is False
+
+    enabled = AppConfig.from_env(
+        _hosted_base_env(
+            FAMILYWALL_TRUST_PROXY="true",
+            FAMILYWALL_USER_1_MCP_USERNAME="alice",
+            FAMILYWALL_USER_1_MCP_PASSWORD="alice-mcp-pass",
+            FAMILYWALL_USER_1_FW_EMAIL="alice@example.com",
+            FAMILYWALL_USER_1_FW_PASSWORD="alice-fw-pass",
+        )
+    )
+    assert enabled.trust_proxy is True
 
 
 def test_hosted_requires_redirect_uri_host_allowlist() -> None:

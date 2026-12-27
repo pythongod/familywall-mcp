@@ -9,9 +9,11 @@ services:
   familywall-mcp:
     build: .
     ports:
-      # Bind the app's internal port 8000 to a host port of your choosing.
-      # Point your NAS's reverse proxy / port forward at this host port.
-      - "8000:8000"
+      # Bind to loopback only so LAN/WAN clients cannot reach the app
+      # directly and spoof X-Forwarded-For. Point DSM's reverse proxy at
+      # localhost and this host port. To use a different host port, keep
+      # the 127.0.0.1 prefix (for example "127.0.0.1:18000:8000").
+      - "127.0.0.1:8000:8000"
     env_file: .env
     volumes:
       # Persistent SQLite database and OAuth token state

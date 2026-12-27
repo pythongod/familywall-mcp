@@ -112,7 +112,7 @@ class AppConfig(BaseModel):
     agents: tuple[AgentToken, ...] = ()
     feeds: tuple[FeedToken, ...] = ()
     allowed_redirect_uri_hosts: frozenset[str] = frozenset()
-    trust_proxy: bool = True
+    trust_proxy: bool = False
 
     @field_validator("public_url")
     @classmethod
@@ -286,7 +286,7 @@ class AppConfig(BaseModel):
             "agents": _parse_agents(values),
             "feeds": _parse_feeds(values),
             "allowed_redirect_uri_hosts": _parse_allowed_redirect_uri_hosts(values),
-            "trust_proxy": values.get("FAMILYWALL_TRUST_PROXY", "true"),
+            "trust_proxy": values.get("FAMILYWALL_TRUST_PROXY", "false"),
         }
         try:
             return cls.model_validate(raw)
