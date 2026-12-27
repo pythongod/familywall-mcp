@@ -100,10 +100,19 @@ class OAuthSqliteStore:
                         scopes       TEXT NOT NULL,
                         expires_at   REAL,
                         paired_hash  TEXT,
-                        consumed_at  REAL
+                        consumed_at  REAL,
+                        resource     TEXT
                     )
                     """
                 )
+                # Existing databases created before resource was stored on refresh
+                # tokens need the column added; CREATE TABLE IF NOT EXISTS alone
+                # leaves the old schema in place.
+                refresh_columns = {
+                    row[1] for row in conn.execute("PRAGMA table_info(oauth_refresh_tokens)")
+                }
+                if "resource" not in refresh_columns:
+                    conn.execute("ALTER TABLE oauth_refresh_tokens ADD COLUMN resource TEXT")
                 conn.execute(
                     "CREATE INDEX IF NOT EXISTS idx_access_tokens_subject "
                     "ON oauth_access_tokens(subject)"
@@ -230,6 +239,42 @@ class OAuthSqliteStore:
 
         async with self._lock:
             await asyncio.to_thread(_delete)
+
+    async def take_pending_authorization(self, state: str) -> dict[str, Any] | None:
+        """Atomically read and delete a pending authorization.
+
+        Returns the row iff this call won the consume race; concurrent callers
+        with the same state get ``None``. Expired rows are deleted and omitted.
+        """
+
+        def _take() -> dict[str, Any] | None:
+            conn = self._connect()
+            try:
+                row = conn.execute(
+                    "SELECT * FROM oauth_pending_authorizations WHERE state = ?",
+                    (state,),
+                ).fetchone()
+                if row is None:
+                    return None
+                conn.execute(
+                    "DELETE FROM oauth_pending_authorizations WHERE state = ?",
+                    (state,),
+                )
+                conn.commit()
+                result = dict(row)
+                result["scopes"] = json.loads(result["scopes"])
+                result["redirect_uri_provided_explicitly"] = bool(
+                    result["redirect_uri_provided_explicitly"]
+                )
+                return result
+            finally:
+                conn.close()
+
+        async with self._lock:
+            result = await asyncio.to_thread(_take)
+        if result is not None and result["expires_at"] < time.time():
+            return None
+        return result
 
     # -- Authorization codes ---------------------------------------------
 
@@ -400,8 +445,8 @@ class OAuthSqliteStore:
                     """
                     INSERT INTO oauth_refresh_tokens
                         (token_hash, client_id, subject, scopes, expires_at, paired_hash,
-                         consumed_at)
-                    VALUES (?, ?, ?, ?, ?, ?, NULL)
+                         consumed_at, resource)
+                    VALUES (?, ?, ?, ?, ?, ?, NULL, ?)
                     """,
                     (
                         token_hash,
@@ -410,6 +455,7 @@ class OAuthSqliteStore:
                         json.dumps(data["scopes"]),
                         data.get("expires_at"),
                         data.get("paired_hash"),
+                        data.get("resource"),
                     ),
                 )
                 conn.commit()
@@ -448,21 +494,56 @@ class OAuthSqliteStore:
         return result
 
     async def mark_refresh_token_consumed(self, token: str) -> None:
+        """Mark a refresh token consumed without checking prior state.
+
+        Prefer ``try_consume_refresh_token`` for rotation: that path is atomic
+        and distinguishes first use from reuse.
+        """
+        await self.try_consume_refresh_token(token)
+
+    async def try_consume_refresh_token(self, token: str) -> dict[str, Any] | None:
+        """Atomically mark a refresh token consumed on first use.
+
+        Returns the token row when this call wins the consume race. Returns
+        ``None`` when the token is missing, expired, or already consumed so
+        callers can treat a second presentation as reuse.
+        """
         token_hash = hash_token(token)
 
-        def _mark() -> None:
+        def _consume() -> dict[str, Any] | None:
             conn = self._connect()
             try:
-                conn.execute(
-                    "UPDATE oauth_refresh_tokens SET consumed_at = ? WHERE token_hash = ?",
+                row = conn.execute(
+                    "SELECT * FROM oauth_refresh_tokens WHERE token_hash = ?",
+                    (token_hash,),
+                ).fetchone()
+                if row is None:
+                    return None
+                if row["expires_at"] is not None and row["expires_at"] < time.time():
+                    conn.execute(
+                        "DELETE FROM oauth_refresh_tokens WHERE token_hash = ?",
+                        (token_hash,),
+                    )
+                    conn.commit()
+                    return None
+                if row["consumed_at"] is not None:
+                    return None
+                cursor = conn.execute(
+                    "UPDATE oauth_refresh_tokens SET consumed_at = ? "
+                    "WHERE token_hash = ? AND consumed_at IS NULL",
                     (time.time(), token_hash),
                 )
                 conn.commit()
+                if cursor.rowcount != 1:
+                    return None
+                result = dict(row)
+                result["scopes"] = json.loads(result["scopes"])
+                return result
             finally:
                 conn.close()
 
         async with self._lock:
-            await asyncio.to_thread(_mark)
+            return await asyncio.to_thread(_consume)
 
     async def delete_refresh_token_by_hash(self, token_hash: str) -> None:
         def _delete() -> None:

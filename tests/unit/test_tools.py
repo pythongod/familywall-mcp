@@ -510,6 +510,22 @@ async def test_get_week_overview_uses_discovered_timezone_fallback() -> None:
 
 
 @pytest.mark.asyncio
+async def test_get_week_overview_rejects_invalid_reference_date() -> None:
+    config = AppConfig.from_env(
+        {
+            "FAMILYWALL_LOCAL_SUBJECT": "test-local-user",
+            "FAMILYWALL_MODE": "stdio",
+        }
+    )
+    registry, _ = create_registry(config, create_discovered_family())
+
+    result = await registry._get_week_overview(reference_date="not-a-date")
+
+    assert isinstance(result, ErrorResponse)
+    assert result.error_code == "invalid_argument"
+
+
+@pytest.mark.asyncio
 async def test_add_list_item_refused_when_writes_disabled() -> None:
     """Criterion 10 / F6: add_list_item refuses with zero recorded pool calls
     when writes_disabled."""

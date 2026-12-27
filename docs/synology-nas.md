@@ -56,6 +56,7 @@ FAMILYWALL_MODE=hosted
 FAMILYWALL_PUBLIC_URL=https://your-nas.example.com:4043
 FAMILYWALL_AUTH_SECRET_KEY=<random-32+-character-string>
 FAMILYWALL_ALLOWED_REDIRECT_URI_HOSTS=claude.ai,chatgpt.com
+FAMILYWALL_TRUST_PROXY=true
 FAMILYWALL_BASE_URL=https://api.familywall.com
 
 FAMILYWALL_USER_1_MCP_USERNAME=alice
@@ -70,6 +71,10 @@ clients will hit from the outside.
 
 `FAMILYWALL_BASE_URL` is the upstream FamilyWall API, not the NAS address.
 Set it exactly to `https://api.familywall.com` (without an `/api` suffix).
+
+`FAMILYWALL_TRUST_PROXY=true` is required here so login rate limiting uses
+the client address DSM's reverse proxy forwards. Leave it unset (the
+default is `false`) if anything can reach the container port directly.
 
 Generate the secret key with:
 
@@ -95,16 +100,17 @@ docker compose -f docker-compose.nas.yml up -d --build
 ```
 
 This starts a single `familywall-mcp` container, publishing its internal
-port 8000 to the same port on the NAS's host network. State (SQLite database,
+port 8000 on the NAS loopback address (`127.0.0.1:8000`) so only local
+processes such as DSM's reverse proxy can reach it. State (SQLite database,
 OAuth tokens) persists in the `familywall_data` named volume.
 
 If you'd rather map to a different host port than 8000 (e.g. to avoid a
 collision with something else on the NAS), edit the `ports:` line in
-`docker-compose.nas.yml`:
+`docker-compose.nas.yml` and keep the loopback bind:
 
 ```yaml
 ports:
-  - "18000:8000"   # host:container — point DSM's reverse proxy at 18000
+  - "127.0.0.1:18000:8000"   # host:container — point DSM's reverse proxy at 18000
 ```
 
 ## 4. Point DSM's reverse proxy at the container

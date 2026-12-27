@@ -39,6 +39,7 @@ from mcp.server.auth.provider import (
     AccessToken,
     AuthorizationCode,
     AuthorizationParams,
+    AuthorizeError,
     OAuthAuthorizationServerProvider,
     RefreshToken,
     RegistrationError,
@@ -146,23 +147,60 @@ class FamilyWallAuthProvider(
             raise RegistrationError(
                 error="invalid_client_metadata", error_description="client_id is required"
             )
-        allowed_hosts = self._config.allowed_redirect_uri_hosts
-        if allowed_hosts:
-            for redirect_uri in client_info.redirect_uris or []:
-                host = urlparse(str(redirect_uri)).hostname
-                if host not in allowed_hosts:
-                    raise RegistrationError(
-                        error="invalid_client_metadata",
-                        error_description=(
-                            f"redirect_uri host {host!r} is not in "
-                            "FAMILYWALL_ALLOWED_REDIRECT_URI_HOSTS"
-                        ),
-                    )
+        for redirect_uri in client_info.redirect_uris or []:
+            reason = self._redirect_uri_rejection_reason(str(redirect_uri))
+            if reason is not None:
+                raise RegistrationError(
+                    error="invalid_client_metadata",
+                    error_description=reason,
+                )
         await self._store.put_client(client_info.client_id, client_info.model_dump(mode="json"))
+
+    @staticmethod
+    def _redirect_uri_scheme_allowed(scheme: str, host: str | None) -> bool:
+        if scheme == "https":
+            return True
+        # Native / local MCP clients sometimes register loopback http callbacks.
+        return scheme == "http" and host in {"localhost", "127.0.0.1", "::1"}
+
+    def _redirect_uri_rejection_reason(self, redirect_uri: str) -> str | None:
+        """Return why ``redirect_uri`` is currently disallowed, or None if it is allowed.
+
+        Applied at registration and again at authorize/login time so a client
+        stored before the allowlist or HTTPS rules tightened cannot complete
+        a flow that the current policy would reject.
+        """
+        parsed = urlparse(redirect_uri)
+        host = parsed.hostname
+        if not self._redirect_uri_scheme_allowed(parsed.scheme, host):
+            return (
+                "redirect_uri must use https (http is allowed only for localhost / 127.0.0.1 / ::1)"
+            )
+        if host not in self._config.allowed_redirect_uri_hosts:
+            return f"redirect_uri host {host!r} is not in FAMILYWALL_ALLOWED_REDIRECT_URI_HOSTS"
+        return None
+
+    def _reject_disallowed_redirect_uris(
+        self, client: OAuthClientInformationFull, requested_redirect_uri: str
+    ) -> None:
+        uris = [requested_redirect_uri]
+        uris.extend(str(uri) for uri in client.redirect_uris or [])
+        seen: set[str] = set()
+        for redirect_uri in uris:
+            if redirect_uri in seen:
+                continue
+            seen.add(redirect_uri)
+            reason = self._redirect_uri_rejection_reason(redirect_uri)
+            if reason is not None:
+                raise AuthorizeError(error="invalid_request", error_description=reason)
 
     async def authorize(
         self, client: OAuthClientInformationFull, params: AuthorizationParams
     ) -> str:
+        # Re-check allowlist and HTTPS rules here: DCR may have stored this
+        # client under an older policy, and the operator may have tightened
+        # FAMILYWALL_ALLOWED_REDIRECT_URI_HOSTS since registration.
+        self._reject_disallowed_redirect_uris(client, str(params.redirect_uri))
         # The pending-authorization key MUST be a value only this server
         # chose, never the client-supplied `params.state` -- otherwise an
         # attacker could pre-seed an entry a victim's flow might inherit.
@@ -252,6 +290,7 @@ class FamilyWallAuthProvider(
             scopes=row["scopes"],
             expires_at=int(row["expires_at"]) if row["expires_at"] else None,
             subject=row["subject"],
+            resource=row.get("resource"),
         )
 
     async def exchange_refresh_token(
@@ -261,10 +300,16 @@ class FamilyWallAuthProvider(
         scopes: list[str],
     ) -> OAuthToken:
         # Rotate on every use (OAuth 2.1 requirement for public clients,
-        # applied uniformly here). The old token becomes a replay signal
-        # rather than being deleted outright, so load_refresh_token can
-        # detect reuse above.
-        await self._store.mark_refresh_token_consumed(refresh_token.token)
+        # applied uniformly here). Consume atomically so two concurrent
+        # refreshes cannot both mint a new pair. A lost race raises here;
+        # presenting an already-rotated token again is caught in
+        # load_refresh_token, which revokes the subject's outstanding tokens.
+        consumed = await self._store.try_consume_refresh_token(refresh_token.token)
+        if consumed is None:
+            raise TokenError(
+                error="invalid_grant",
+                error_description="Refresh token already used or invalid",
+            )
 
         if refresh_token.subject is None:
             raise TokenError(
@@ -272,11 +317,15 @@ class FamilyWallAuthProvider(
             )
 
         new_scopes = scopes or refresh_token.scopes
+        # Preserve the RFC 8707 resource from the original grant. Hosted mode
+        # validates access-token resource against /mcp; dropping it here made
+        # every refreshed token fail bearer auth.
+        resource = refresh_token.resource or consumed.get("resource")
         access_token, new_refresh_token = await self._issue_token_pair(
             client_id=client.client_id,
             subject=refresh_token.subject,
             scopes=new_scopes,
-            resource=None,
+            resource=resource,
         )
         return OAuthToken(
             access_token=access_token,
@@ -348,6 +397,9 @@ class FamilyWallAuthProvider(
         scopes: list[str],
         resource: str | None,
     ) -> tuple[str, str]:
+        # Default the audience to this server's MCP endpoint when the client
+        # omitted resource: hosted bearer auth requires an exact match.
+        bound_resource = resource or f"{self._public_url}/mcp"
         access_token = f"fw_{secrets.token_hex(32)}"
         refresh_token = f"fw_refresh_{secrets.token_hex(32)}"
         access_hash = hash_token(access_token)
@@ -358,7 +410,7 @@ class FamilyWallAuthProvider(
             {
                 "client_id": client_id,
                 "subject": subject,
-                "resource": resource,
+                "resource": bound_resource,
                 "scopes": scopes,
                 "expires_at": now + ACCESS_TOKEN_TTL_SECONDS,
                 "paired_hash": refresh_hash,
@@ -372,6 +424,7 @@ class FamilyWallAuthProvider(
                 "scopes": scopes,
                 "expires_at": now + REFRESH_TOKEN_TTL_SECONDS,
                 "paired_hash": access_hash,
+                "resource": bound_resource,
             },
         )
         return access_token, refresh_token
@@ -382,15 +435,18 @@ class FamilyWallAuthProvider(
     def _client_ip(self, request: Request) -> str:
         """Best-effort source IP for login-attempt throttling.
 
-        Trusts the first hop of X-Forwarded-For because Caddy is the sole
-        ingress in the documented deployment topology (docker-compose.prod.yml
-        never publishes this app's port directly) and sets this header on
-        every request it proxies; falls back to the raw socket peer for
-        local/non-Docker use where nothing sits in front at all.
+        ``trust_proxy`` defaults to false: only the socket peer is used, so a
+        direct client cannot spoof ``X-Forwarded-For`` and reset the login
+        throttle. Enable it only when this process is reachable solely
+        through a trusted reverse proxy that overwrites that header; then
+        trust the *rightmost* hop (the address the proxy observed).
         """
-        forwarded = request.headers.get("x-forwarded-for")
-        if forwarded:
-            return forwarded.split(",")[0].strip()
+        if self._config.trust_proxy:
+            forwarded = request.headers.get("x-forwarded-for")
+            if forwarded:
+                hops = [hop.strip() for hop in forwarded.split(",") if hop.strip()]
+                if hops:
+                    return hops[-1]
         return request.client.host if request.client else "unknown"
 
     def _check_login_rate_limit(self, ip: str) -> None:
@@ -411,11 +467,9 @@ class FamilyWallAuthProvider(
         self._login_attempts.setdefault(ip, []).append(time.time())
 
     def _csrf_signature(self, csrf_token: str) -> str:
-        key = (
-            self._config.auth_secret_key.get_secret_value().encode("utf-8")
-            if self._config.auth_secret_key
-            else b""
-        )
+        if self._config.auth_secret_key is None:
+            raise RuntimeError("auth_secret_key is required for CSRF signing")
+        key = self._config.auth_secret_key.get_secret_value().encode("utf-8")
         return hmac.new(key, csrf_token.encode("utf-8"), hashlib.sha256).hexdigest()
 
     async def handle_login_page(self, request: Request) -> Response:
@@ -481,17 +535,31 @@ class FamilyWallAuthProvider(
         ):
             raise HTTPException(400, "Invalid or missing anti-forgery token; try connecting again")
 
-        pending = await self._store.get_pending_authorization(state)
-        if pending is None:
-            raise HTTPException(400, "Invalid or expired state parameter; try connecting again")
-
+        # Always run a fixed-length digest compare, even for an unknown
+        # username, so timing does not distinguish "no such user" from
+        # "wrong password" and unequal password lengths never raise.
         user = self._config.find_hosted_user(username)
-        if user is None or not secrets.compare_digest(
-            password, user.mcp_password.get_secret_value()
-        ):
+        expected_password = (
+            user.mcp_password.get_secret_value()
+            if user is not None
+            else self._dummy_login_password()
+        )
+        password_ok = self._passwords_match(password, expected_password)
+        if user is None or not password_ok:
             self._record_login_failure(ip)
             raise HTTPException(401, "Invalid credentials")
         self._login_attempts.pop(ip, None)
+
+        # Consume the pending authorization atomically so a concurrent POST
+        # with the same state cannot mint a second authorization code.
+        pending = await self._store.take_pending_authorization(state)
+        if pending is None:
+            raise HTTPException(400, "Invalid or expired state parameter; try connecting again")
+
+        # Policy may have tightened after authorize() stored this pending
+        # login; refuse to mint a code that would redirect off-allowlist.
+        if self._redirect_uri_rejection_reason(pending["redirect_uri"]) is not None:
+            raise HTTPException(400, "Redirect URI is no longer allowed; try connecting again")
 
         new_code = f"fw_{secrets.token_hex(16)}"
         await self._store.put_authorization_code(
@@ -507,7 +575,6 @@ class FamilyWallAuthProvider(
                 "expires_at": time.time() + AUTHORIZATION_CODE_TTL_SECONDS,
             },
         )
-        await self._store.delete_pending_authorization(state)
 
         # `state` echoed back here MUST be the client's own original value
         # (`client_state`), never our internal pending-authorization key.
@@ -517,3 +584,24 @@ class FamilyWallAuthProvider(
         response = RedirectResponse(url=redirect_url, status_code=302)
         response.delete_cookie("fw_csrf")
         return response
+
+    def _dummy_login_password(self) -> str:
+        """A stable dummy secret for unknown-user login compares.
+
+        Derived from the auth secret so it is not a fixed public string, while
+        remaining constant for the life of the process configuration.
+        """
+        key = (
+            self._config.auth_secret_key.get_secret_value().encode("utf-8")
+            if self._config.auth_secret_key
+            else b"familywall-mcp"
+        )
+        return hmac.new(key, b"unknown-user-login", hashlib.sha256).hexdigest()
+
+    @staticmethod
+    def _passwords_match(provided: str, expected: str) -> bool:
+        """Compare passwords via SHA-256 digests so length cannot short-circuit."""
+        return hmac.compare_digest(
+            hashlib.sha256(provided.encode("utf-8")).digest(),
+            hashlib.sha256(expected.encode("utf-8")).digest(),
+        )

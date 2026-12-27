@@ -191,8 +191,19 @@ class TestReadOnlyEnforcement:
         assert not isinstance(result, ErrorResponse)
         assert isinstance(pool, FakeSessionPool)
 
+    async def test_hosted_mode_refuses_writes_without_access_token(self) -> None:
+        registry, pool = create_registry(_hosted_writes_on(), create_discovered_family())
+        result = await registry._set_list_item_checked("task/1", True)
+        assert isinstance(result, ErrorResponse)
+        assert result.error_code == "authentication_required"
+        assert pool.calls == []
+
 
 def _writes_on() -> AppConfig:
     from tests.unit.test_tools import _writes_config
 
     return _writes_config(True)
+
+
+def _hosted_writes_on() -> AppConfig:
+    return _hosted_config(FAMILYWALL_ENABLE_WRITES="true")

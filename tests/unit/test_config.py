@@ -36,6 +36,7 @@ def test_hosted_accepts_valid_dummy_settings() -> None:
             "FAMILYWALL_MODE": "hosted",
             "FAMILYWALL_PUBLIC_URL": "https://mcp.example.invalid/",
             "FAMILYWALL_AUTH_SECRET_KEY": "x" * 32,
+            "FAMILYWALL_ALLOWED_REDIRECT_URI_HOSTS": "client.example",
             "FAMILYWALL_USER_1_MCP_USERNAME": "alice",
             "FAMILYWALL_USER_1_MCP_PASSWORD": "mcp-pass",
             "FAMILYWALL_USER_1_FW_EMAIL": "alice@example.com",
@@ -47,6 +48,7 @@ def test_hosted_accepts_valid_dummy_settings() -> None:
     assert config.auth_secret_key is not None
     assert "x" * 32 not in repr(config)
     assert [u.mcp_username for u in config.hosted_users] == ["alice"]
+    assert config.trust_proxy is False
 
 
 def test_hosted_rejects_short_auth_key() -> None:
@@ -78,6 +80,7 @@ def _hosted_base_env(**overrides: str) -> dict[str, str]:
         "FAMILYWALL_MODE": "hosted",
         "FAMILYWALL_PUBLIC_URL": "https://mcp.example.invalid",
         "FAMILYWALL_AUTH_SECRET_KEY": "x" * 32,
+        "FAMILYWALL_ALLOWED_REDIRECT_URI_HOSTS": "client.example",
     }
     env.update(overrides)
     return env
@@ -153,8 +156,8 @@ def test_allowed_redirect_uri_hosts_parses_comma_separated_and_trims() -> None:
     assert config.allowed_redirect_uri_hosts == frozenset({"host1.example", "host2.example"})
 
 
-def test_allowed_redirect_uri_hosts_empty_means_no_restriction() -> None:
-    config = AppConfig.from_env(
+def test_trust_proxy_defaults_false_and_parses_true() -> None:
+    default = AppConfig.from_env(
         _hosted_base_env(
             FAMILYWALL_USER_1_MCP_USERNAME="alice",
             FAMILYWALL_USER_1_MCP_PASSWORD="alice-mcp-pass",
@@ -162,7 +165,32 @@ def test_allowed_redirect_uri_hosts_empty_means_no_restriction() -> None:
             FAMILYWALL_USER_1_FW_PASSWORD="alice-fw-pass",
         )
     )
-    assert config.allowed_redirect_uri_hosts == frozenset()
+    assert default.trust_proxy is False
+
+    enabled = AppConfig.from_env(
+        _hosted_base_env(
+            FAMILYWALL_TRUST_PROXY="true",
+            FAMILYWALL_USER_1_MCP_USERNAME="alice",
+            FAMILYWALL_USER_1_MCP_PASSWORD="alice-mcp-pass",
+            FAMILYWALL_USER_1_FW_EMAIL="alice@example.com",
+            FAMILYWALL_USER_1_FW_PASSWORD="alice-fw-pass",
+        )
+    )
+    assert enabled.trust_proxy is True
+
+
+def test_hosted_requires_redirect_uri_host_allowlist() -> None:
+    with pytest.raises(ConfigurationError) as exc_info:
+        AppConfig.from_env(
+            _hosted_base_env(
+                FAMILYWALL_ALLOWED_REDIRECT_URI_HOSTS="",
+                FAMILYWALL_USER_1_MCP_USERNAME="alice",
+                FAMILYWALL_USER_1_MCP_PASSWORD="alice-mcp-pass",
+                FAMILYWALL_USER_1_FW_EMAIL="alice@example.com",
+                FAMILYWALL_USER_1_FW_PASSWORD="alice-fw-pass",
+            )
+        )
+    assert exc_info.value.info.code == "hosted_redirect_hosts_missing"
 
 
 def test_find_hosted_user_is_case_insensitive_and_none_for_unknown() -> None:

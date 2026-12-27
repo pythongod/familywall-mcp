@@ -533,6 +533,7 @@ async def test_hosted_app_accepts_a_read_only_agent_token(tmp_path: Path) -> Non
                     "FAMILYWALL_MODE": "hosted",
                     "FAMILYWALL_PUBLIC_URL": "https://mcp.example.invalid",
                     "FAMILYWALL_AUTH_SECRET_KEY": "x" * 32,
+                    "FAMILYWALL_ALLOWED_REDIRECT_URI_HOSTS": "client.example",
                     "FAMILYWALL_USER_1_MCP_USERNAME": "bob",
                     "FAMILYWALL_USER_1_MCP_PASSWORD": "bob-mcp-pass",
                     "FAMILYWALL_USER_1_FW_EMAIL": "bob@example.com",

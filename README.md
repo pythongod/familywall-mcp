@@ -316,6 +316,7 @@ FAMILYWALL_MODE=hosted
 FAMILYWALL_PUBLIC_URL=https://your-domain.com
 FAMILYWALL_AUTH_SECRET_KEY=<random-32+-character-string>
 FAMILYWALL_ALLOWED_REDIRECT_URI_HOSTS=claude.ai,chatgpt.com
+FAMILYWALL_TRUST_PROXY=true
 FAMILYWALL_BASE_URL=https://api.familywall.com
 
 FAMILYWALL_USER_1_MCP_USERNAME=alice
@@ -344,7 +345,10 @@ cp Caddyfile.example Caddyfile
 
 ```
 your-domain.example.com {
-    reverse_proxy familywall-mcp:8000
+    reverse_proxy familywall-mcp:8000 {
+        header_up X-Forwarded-For {remote_host}
+        header_up X-Real-IP {remote_host}
+    }
 }
 ```
 
@@ -444,6 +448,7 @@ See `.env.example` for the full, commented list. In short:
 | `FAMILYWALL_PORT` | hosted | Internal port the server listens on (default `8000`) |
 | `FAMILYWALL_AUTH_SECRET_KEY` | hosted | Random ≥32-character string for signing cookies/CSRF tokens |
 | `FAMILYWALL_ALLOWED_REDIRECT_URI_HOSTS` | hosted | Comma-separated hosts an OAuth client may redirect to (`claude.ai,chatgpt.com`) |
+| `FAMILYWALL_TRUST_PROXY` | hosted | `true`/`false` (default `false`). Set `true` only behind a reverse proxy that overwrites `X-Forwarded-For` |
 | `FAMILYWALL_USER_<N>_MCP_USERNAME` / `_MCP_PASSWORD` / `_FW_EMAIL` / `_FW_PASSWORD` | hosted | One block per invited family member (up to 20) |
 | `FAMILYWALL_AGENT_<N>_NAME` / `_TOKEN_SHA256` / `_SUBJECT` / `_WRITES` | hosted | One block per agent token (up to 20); read-only unless `_WRITES=true` |
 
